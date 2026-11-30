@@ -34,6 +34,14 @@ await writeFile(join(home, 'settings.yaml'), 'model: v1\n');
 await writeFile(join(profile, 'cordis.patch.yml'), '# patch\n[]\n');
 await writeFile(join(profile, 'package.json'), '{"name":"test","v":1}\n');
 
+// W109 起「留空 = 自动发现」：绝大多数用例要的是「没有插件」，而开发机的模块解析
+// 路径（~/node_modules 以及其他祖先 node_modules）里可能挂着真实插件 —— 不隔离就会
+// 把它们收进快照，恢复时还会往回写。用一个空的显式白名单把自动发现钉死；
+// 文件末尾的 W109 段落自己摘掉该变量，专门验证自动发现本身。
+const noPluginsDir = join(root, 'no-plugins');
+await mkdir(noPluginsDir, { recursive: true });
+process.env.DSH_PLUGIN_DIRS = noPluginsDir;
+
 // ★ 2026-08-18 隔离修复：lib/index.js 在模块加载时按 env 求值 SETTINGS_FILE /
 //   LEGACY_ROOT，默认落到 $DSH_HOME/undo*（真实 home）。必须在 import 之前把
 //   这两个 env 指向测试目录，否则测试产生的 undo/redo 记录会写脏真实 home 的
@@ -370,6 +378,8 @@ const ctx8 = {
   systemPrompt: { section: () => () => { } }, get: () => undefined,
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
+// 这一段要断言「只收显式白名单里的 1 个插件」，白名单里不能混进顶部的隔离目录
+delete process.env.DSH_PLUGIN_DIRS;
 apply(ctx8, { manualDir: join(snap8, 'manual'), autoDir: join(snap8, 'auto'), homeDir: home8, profileDir: profile8, watch: false, pluginDirs: [plugin8] });
 await new Promise((r) => setTimeout(r, 300));
 const run8 = async (name, args) => (await tools8.get(name).execute(args, {}));
@@ -416,6 +426,7 @@ check((await readFile(join(profile8, 'package.json'), 'utf8')).includes('"v":1')
 check(out8.includes('plugin:plugin-fake/lib/index.js'), 'report lists the plugin file');
 check(out8.includes('restart of DSH'), 'report mentions restart requirement (v0.3)');
 await rm(root8, { recursive: true, force: true });
+process.env.DSH_PLUGIN_DIRS = noPluginsDir;
 
 console.log('== 17. crash attribution: stale boot-state -> last-good suggestion (v0.3) ==');
 const root9 = await mkdtemp(join(tmpdir(), 'dsh-undo-test9-'));
@@ -1839,6 +1850,272 @@ await cleanup(root30);
   check(fbGone, 'P6: newly-created file deleted');
   check((await core.readMessageOps(mcfg, 'msg-x'))?.batchId === 'msg-x', 'P6: batch file persists after undo');
   await rm(mroot, { recursive: true, force: true });
+}
+
+// ── W113：消息级撤销修复（绝对路径 / schemaVersion / blob 引用 / 旧批次）──────
+{
+  const core = await import('../lib/core.mjs');
+  const wroot = await mkdtemp(join(tmpdir(), 'dsh-undo-w113-'));
+  const work = join(wroot, 'work');
+  const auto = join(wroot, 'auto');
+  const settingsFile = join(wroot, 'undo', 'settings.json');
+  await mkdir(join(work, 'sub'), { recursive: true });
+  const cfg = { autoDir: auto, manualDir: join(wroot, 'manual'), settingsFile, workspaceDirs: [], fileToolWhitelist: ['write'], keepMessageOps: 200, profileName: 'w113' };
+  const mkExec = (rel) => ({ name: 'write', arguments: { path: rel }, agent: { session: { header: { cwd: work } } } });
+  const mkListener = () => core.makePreExecuteListener({ cfg, logger: { warn: () => { } } });
+  const callWith = (lis, exec, after) => lis(exec, async () => { if (after) await after(); return { kind: 'allow' }; });
+
+  // 一、相对路径必须按会话工作区根（header.cwd）解析成绝对路径
+  const relNote = join('sub', 'note.txt');
+  const absNote = join(work, 'sub', 'note.txt');
+  await writeFile(absNote, 'v0');
+  await callWith(mkListener(), mkExec(relNote), () => writeFile(absNote, 'v1'));
+  const b1 = (await core.listMessageOps(cfg))[0];
+  const b1raw = await core.readMessageOps(cfg, b1.id);
+  const op1 = b1.ops[0] ?? {};
+  check(op1.path === absNote && op1.root === work && op1.beforeExists === true,
+    `W113: 相对路径按会话工作区根落成绝对路径（beforeExists=${op1.beforeExists}, path=${op1.path}）`);
+
+  // 二、撤回该批次，内容回到写入前
+  const u1 = await core.undoMessage(cfg, b1.id);
+  check(u1.ok && (await readFile(absNote, 'utf8')) === 'v0', 'W113: 撤回该批次后文件回到写入前内容');
+
+  // 三、清理孤儿 blob 时，消息批次的 beforeHash 是活引用（修复前会被删掉）
+  const beforeHash = op1.beforeHash;
+  const prunedBlobs = await core.pruneOrphanBlobs(cfg, await core.listSnapshots(cfg));
+  check(!!beforeHash && (await core.readBlob(cfg, beforeHash)) !== null,
+    `W113: 快照清理不动回滚内容（本轮清掉 ${prunedBlobs} 个孤儿 blob，回滚内容仍在）`);
+
+  // 四、新批次 schemaVersion=2；旧批次（无该字段）标 legacy
+  const legacyFile = join(auto, 'message-ops', 'msg-old.json');
+  await mkdir(join(auto, 'message-ops'), { recursive: true });
+  await writeFile(legacyFile, JSON.stringify({
+    batchId: 'msg-old', messageId: 'old', startedAt: '2026-05-01T00:00:00.000Z',
+    ops: [{ tool: 'write', path: join('sub', 'note.txt'), beforeHash: null, beforeExists: false, ts: 1 }],
+  }, null, 2));
+  const listNow = await core.listMessageOps(cfg);
+  const entryNew = listNow.find((b) => b.id === b1.id);
+  const entryOld = listNow.find((b) => b.id === 'msg-old');
+  check(b1raw?.schemaVersion === 2 && entryNew?.legacy === false && entryOld?.legacy === true,
+    'W113: 新批次 schemaVersion=2 不标 legacy，旧批次标 legacy');
+
+  // 五、旧批次一律拒绝撤回，文件不动
+  await writeFile(absNote, 'v2');
+  const uOld = await core.undoMessage(cfg, 'msg-old');
+  check(uOld.ok === false && uOld.code === 'legacy-batch' && (await readFile(absNote, 'utf8')) === 'v2',
+    'W113: 旧批次返回 legacy-batch 且文件未被改动');
+
+  // 六、同文件多次写入回到最初内容；批次后被改写则被 #34 守卫跳过
+  const absTwice = join(work, 'sub', 'twice.txt');
+  const relTwice = join('sub', 'twice.txt');
+  await writeFile(absTwice, 'a0');
+  const l2 = mkListener();
+  await callWith(l2, mkExec(relTwice), () => writeFile(absTwice, 'a1'));
+  await callWith(l2, mkExec(relTwice), () => writeFile(absTwice, 'a2'));
+  const b2 = (await core.listMessageOps(cfg)).find((b) => b.id !== b1.id && b.id !== 'msg-old' && b.ops.length === 2);
+  const u2 = await core.undoMessage(cfg, b2.id);
+  const backToA0 = (await readFile(absTwice, 'utf8')) === 'a0';
+  await writeFile(absTwice, 'b0');
+  const l3 = mkListener();
+  await callWith(l3, mkExec(relTwice), () => writeFile(absTwice, 'b1'));
+  const b3 = (await core.listMessageOps(cfg)).find((b) => b.id !== b1.id && b.id !== 'msg-old' && b.id !== b2.id);
+  await writeFile(absTwice, 'b2');
+  const u3 = await core.undoMessage(cfg, b3.id);
+  check(backToA0 && (await readFile(absTwice, 'utf8')) === 'b2' && u3.skipped.length === 1,
+    `W113: 同文件多次写入回到最初内容（a0=${backToA0}）；批次后被改写则跳过（skipped=${u3.skipped.length}）`);
+
+  // 七、并发追加同一批次不丢 op
+  await Promise.all([
+    core.appendMessageOp(cfg, { batchId: 'msg-conc', messageId: 'c1', op: { tool: 'write', path: join(work, 'c1.txt'), beforeExists: false, ts: 1 } }),
+    core.appendMessageOp(cfg, { batchId: 'msg-conc', messageId: 'c1', op: { tool: 'write', path: join(work, 'c2.txt'), beforeExists: false, ts: 2 } }),
+  ]);
+  const conc = await core.readMessageOps(cfg, 'msg-conc');
+  check(conc?.ops?.length === 2, `W113: 并发两次追加都保留（实际 ${conc?.ops?.length ?? 0} 条）`);
+
+  // 八、缺内容进 missing，回滚日志四项计数齐全
+  await core.appendMessageOp(cfg, { batchId: 'msg-miss', messageId: 'm', op: { tool: 'write', path: join(work, 'missing.txt'), beforeHash: 'deadbeef'.repeat(5), beforeExists: true, ts: 1 } });
+  const um = await core.undoMessage(cfg, 'msg-miss');
+  const logLines = (await readFile(join(dirname(settingsFile), 'rollback-log.jsonl'), 'utf8')).split(/\r?\n/).filter(Boolean);
+  const lastLog = JSON.parse(logLines[logLines.length - 1] ?? '{}');
+  check(um.ok && um.missing.length === 1
+    && lastLog.changed !== undefined && lastLog.deleted !== undefined && lastLog.missing === 1 && lastLog.skipped !== undefined,
+    'W113: 缺内容计入 missing，回滚日志含 changed/deleted/missing/skipped');
+  await rm(wroot, { recursive: true, force: true });
+}
+
+// ── W114：恢复的部分失败可见（缺副本进 missing、逐文件 errors、异常落日志）──────
+{
+  const core = await import('../lib/core.mjs');
+  const vroot = await mkdtemp(join(tmpdir(), 'dsh-undo-w114-'));
+  const home = join(vroot, 'home'), profile = join(vroot, 'profile');
+  const manual = join(vroot, 'manual'), auto = join(vroot, 'auto');
+  await mkdir(home, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  await mkdir(join(vroot, 'noplugins'), { recursive: true });
+  await writeFile(join(home, 'settings.yaml'), 'model: v1\n');
+  await writeFile(join(profile, 'cordis.patch.yml'), '# patch\n[]\n');
+  await writeFile(join(profile, 'package.json'), '{"name":"w114","v":1}\n');
+  const cfg = core.buildConfig({ profileName: 'web', homeDir: home, profileDir: profile, manualDir: manual, autoDir: auto, pluginDirs: [join(vroot, 'noplugins')] });
+  const s1 = await core.createSnapshot(cfg, 'manual', 'w114-base');
+  const s1dir = join(manual, s1.id);
+
+  // 一、快照里缺配置副本 → missing 记录，其余照常恢复（仍是 ok）
+  await rm(join(s1dir, 'profile-package.json'), { force: true });
+  await writeFile(join(profile, 'cordis.patch.yml'), '# live changed\n');
+  const r1 = await core.restore(cfg, 'id', s1.id);
+  check(r1.ok && r1.missing.some((m) => String(m).includes('profile-package.json')) && r1.errors.length === 0,
+    `W114: 快照副本缺失进 missing，其余照常恢复（missing=${r1.missing.length}）`);
+
+  // 二、目标文件不可写 → 逐文件隔离：其余文件成功，errors 记到正确路径
+  // 用独立快照：上一条已经把 s1 里的 package.json 副本删掉了。
+  const sRO = await core.createSnapshot(cfg, 'manual', 'w114-ro');
+  const roTarget = join(profile, 'package.json');
+  await writeFile(roTarget, '{"name":"w114","v":2}\n');
+  if (process.platform === 'win32') {
+    await chmod(roTarget, 0o444); // Windows 上覆盖只读文件的 rename 会 EPERM
+  } else {
+    // POSIX 上 rename 不受文件权限限制（只看目录），换成同名目录制造同类写失败
+    await rm(roTarget, { force: true });
+    await mkdir(roTarget);
+  }
+  const r2 = await core.restore(cfg, 'id', sRO.id);
+  if (process.platform === 'win32') await chmod(roTarget, 0o644); else await rm(roTarget, { recursive: true, force: true });
+  check(r2.ok && (r2.errors ?? []).some((e) => String(e.path).includes('profile-package.json'))
+    && r2.restored.includes('home-settings.yaml') && r2.restored.includes('profile-cordis.patch.yml'),
+    `W114: 写盘失败被隔离（errors=${(r2.errors ?? []).length}，其余仍恢复）`);
+
+  // 三、有 errors 时结果文案标「部分完成」并逐条列出
+  const text2 = core.renderRestoreResult(r2);
+  check(text2.includes('Partially completed') && text2.includes('profile-package.json'),
+    'W114: 结果文案标「部分完成」并列出失败路径');
+
+  // 四、失败路径也写回滚日志，errors 计数与结果一致
+  const logLines = (await readFile(join(dirname(cfg.settingsFile), 'rollback-log.jsonl'), 'utf8')).split(/\r?\n/).filter(Boolean);
+  const lastLog = JSON.parse(logLines[logLines.length - 1] ?? '{}');
+  check(lastLog.errors === (r2.errors ?? []).length && lastLog.mode === 'restore',
+    `W114: 回滚日志记录 errors 计数（日志 ${lastLog.errors} / 结果 ${(r2.errors ?? []).length}）`);
+
+  // 五、全部成功时输出不带错误段落（成功路径行为不变）
+  const s2 = await core.createSnapshot(cfg, 'manual', 'w114-good');
+  await writeFile(join(profile, 'package.json'), '{"name":"w114","v":9}\n');
+  const r5 = await core.restore(cfg, 'id', s2.id);
+  const text5 = core.renderRestoreResult(r5);
+  check(r5.ok && r5.errors.length === 0 && !text5.includes('Partially completed')
+    && text5.startsWith('Restored snapshot') && r5.restored.includes('profile-package.json'),
+    'W114: 全部成功时 errors 为空、输出与旧行为一致');
+
+  // 六、旧格式快照（无 plugins/profileFiles/errors 字段）照常可恢复
+  const oldId = '20200101-000000-dead';
+  await mkdir(join(manual, oldId), { recursive: true });
+  const oldBody = '{"name":"w114","v":"legacy"}\n';
+  await writeFile(join(manual, oldId, 'profile-package.json'), oldBody);
+  await writeFile(join(manual, oldId, 'manifest.json'), JSON.stringify({
+    id: oldId, time: new Date().toISOString(), kind: 'manual', reason: 'legacy-format',
+    files: [{ name: 'profile-package.json', size: Buffer.byteLength(oldBody) }],
+    sensitiveMode: 'redact', redacted: [], profile: 'web',
+  }));
+  const r6 = await core.restore(cfg, 'id', oldId);
+  check(r6.ok && r6.errors.length === 0 && (await readFile(join(profile, 'package.json'), 'utf8')).includes('"legacy"'),
+    'W114: 旧格式快照照常恢复（无新字段也不报错）');
+  await rm(vroot, { recursive: true, force: true });
+}
+
+// ── W110：快照缺项可见（列表标记 / 面板明细 / 体检提示）────────────────────────
+{
+  const core = await import('../lib/core.mjs');
+  const proot = await mkdtemp(join(tmpdir(), 'dsh-undo-w110-'));
+  const home = join(proot, 'home'), profile = join(proot, 'profile');
+  await mkdir(home, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  await writeFile(join(home, 'settings.yaml'), 'model: w110\n');
+  await writeFile(join(profile, 'cordis.patch.yml'), '# patch\n[]\n');
+  await writeFile(join(profile, 'package.json'), '{"name":"w110","v":1}\n');
+  // 缺项插件：一个 300KB 代码文件会被 256KB 上限跳过，另一个正常文件要采到
+  const bigPlugin = join(proot, 'plugins', 'dsh-big');
+  await mkdir(join(bigPlugin, 'lib'), { recursive: true });
+  await writeFile(join(bigPlugin, 'package.json'), '{"name":"dsh-big","version":"1.0.0"}\n');
+  await writeFile(join(bigPlugin, 'lib', 'index.js'), 'export const x = 1;\n');
+  await writeFile(join(bigPlugin, 'big.js'), 'J'.repeat(300 * 1024));
+  const cfg = core.buildConfig({ profileName: 'web', homeDir: home, profileDir: profile, manualDir: join(proot, 'm1'), autoDir: join(proot, 'a1'), pluginDirs: [bigPlugin] });
+  const tools = new Map();
+  const ctx = {
+    tools: { register: (t) => { tools.set(t.name, t); return () => { }; } },
+    systemPrompt: { section: () => () => { } }, get: () => undefined,
+    effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
+  };
+  apply(ctx, { manualDir: cfg.manualDir, autoDir: cfg.autoDir, homeDir: home, profileDir: profile, watch: false, pluginDirs: [bigPlugin] });
+  await waitBaseline(cfg.autoDir);
+  const runW = async (name, args) => (await tools.get(name).execute(args, {}));
+  await runW('undo_snapshot', { reason: 'w110-missing' });
+  const snap110 = (await core.listSnapshots(cfg)).find((s) => s.reason === 'w110-missing');
+  const miss110 = core.snapshotMissingInfo(snap110);
+  const out110 = await runW('undo_list', {});
+
+  // 一、列表行标 [missing N]，明细带路径与原因
+  check(miss110.count === 1 && miss110.items[0].path === 'big.js' && miss110.items[0].reason === 'too-large'
+    && out110.includes('[missing 1]'),
+    `W110: undo_list 标 [missing 1]，明细 ${JSON.stringify(miss110.items)}`);
+
+  // 二、面板按 skipped 逐条列路径与 too-large 原因（源码级：详情由行内 badge 的 title 承载）
+  const cli110 = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
+  check(cli110.includes('const undoMissChips') && cli110.includes('(p.skipped ?? [])')
+    && cli110.includes('snap.missingWhyTooLarge') && cli110.includes('list.missing'),
+    'W110: 面板详情按 skipped 逐条列出路径与 too-large 原因');
+
+  // 三、体检出现 snapshot-incomplete，且只针对最新一份快照
+  const health110 = await core.healthCheck(cfg);
+  const inc110 = (health110.findings ?? []).filter((f) => f.code === 'snapshot-incomplete');
+  check(inc110.length === 1 && String(inc110[0].detail).includes(snap110.id),
+    `W110: 体检报 snapshot-incomplete（${inc110[0]?.detail ?? 'none'}）`);
+
+  // 四、全覆盖时列表 / 面板数据 / 体检三处都不出现标记
+  const cleanPlugin = join(proot, 'plugins', 'dsh-clean');
+  await mkdir(join(cleanPlugin, 'lib'), { recursive: true });
+  await writeFile(join(cleanPlugin, 'package.json'), '{"name":"dsh-clean","version":"1.0.0"}\n');
+  await writeFile(join(cleanPlugin, 'lib', 'index.js'), 'export const y = 2;\n');
+  const cfg2 = core.buildConfig({ profileName: 'web', homeDir: home, profileDir: profile, manualDir: join(proot, 'm2'), autoDir: join(proot, 'a2'), pluginDirs: [cleanPlugin] });
+  const tools2 = new Map();
+  const ctx2 = { ...ctx, tools: { register: (t) => { tools2.set(t.name, t); return () => { }; } } };
+  apply(ctx2, { manualDir: cfg2.manualDir, autoDir: cfg2.autoDir, homeDir: home, profileDir: profile, watch: false, pluginDirs: [cleanPlugin] });
+  await waitBaseline(cfg2.autoDir);
+  const run2 = async (name, args) => (await tools2.get(name).execute(args, {}));
+  await run2('undo_snapshot', { reason: 'w110-clean' });
+  const out2 = await run2('undo_list', {});
+  const health2 = await core.healthCheck(cfg2);
+  const cleanSnap = (await core.listSnapshots(cfg2)).find((s) => s.reason === 'w110-clean');
+  const miss2 = core.snapshotMissingInfo(cleanSnap);
+  check(!out2.includes('[missing') && miss2.count === 0 && !miss2.truncated
+    && !(health2.findings ?? []).some((f) => f.code === 'snapshot-incomplete'),
+    'W110: 全覆盖时列表、面板数据、体检三处都不出现缺项标记');
+
+  // 五、总量截断：行内 [truncated]，体检 detail 说明截断
+  const truncPlugin = join(proot, 'plugins', 'dsh-trunc');
+  await mkdir(truncPlugin, { recursive: true });
+  await writeFile(join(truncPlugin, 'package.json'), '{"name":"dsh-trunc","version":"1.0.0"}\n');
+  const chunk = Buffer.alloc(256 * 1024, 0x61);
+  for (let i = 0; i < 22; i++) await writeFile(join(truncPlugin, `f${i}.js`), chunk);
+  const cfg3 = core.buildConfig({ profileName: 'web', homeDir: home, profileDir: profile, manualDir: join(proot, 'm3'), autoDir: join(proot, 'a3'), pluginDirs: [truncPlugin] });
+  const tools3 = new Map();
+  const ctx3 = { ...ctx, tools: { register: (t) => { tools3.set(t.name, t); return () => { }; } } };
+  apply(ctx3, { manualDir: cfg3.manualDir, autoDir: cfg3.autoDir, homeDir: home, profileDir: profile, watch: false, pluginDirs: [truncPlugin] });
+  await waitBaseline(cfg3.autoDir);
+  const run3 = async (name, args) => (await tools3.get(name).execute(args, {}));
+  await run3('undo_snapshot', { reason: 'w110-trunc' });
+  const out3 = await run3('undo_list', {});
+  const health3 = await core.healthCheck(cfg3);
+  const truncFinding = (health3.findings ?? []).find((f) => f.code === 'snapshot-incomplete');
+  check(out3.includes('[truncated]') && !!truncFinding && String(truncFinding.detail).includes('truncated'),
+    'W110: 总量截断时行内标 [truncated]，体检 detail 说明截断');
+
+  // 六、局内外一致：两个前端都按 plugins[].skipped 计算，双语文案成对
+  const webui110 = await readFile(new URL('../tools/webui/app.js', import.meta.url), 'utf8');
+  const zh110 = JSON.parse(await readFile(new URL('../lib/i18n/zh.json', import.meta.url), 'utf8'));
+  const en110 = JSON.parse(await readFile(new URL('../lib/i18n/en.json', import.meta.url), 'utf8'));
+  const keys110 = ['list.missing', 'list.truncatedChip', 'snap.missingHead', 'snap.missingWhyTooLarge', 'snap.missingWhyTruncated'];
+  check(webui110.includes('(p.skipped ?? [])') && webui110.includes('missingFiles') && webui110.includes('snapshotTruncated')
+    && keys110.every((k) => typeof zh110[k] === 'string' && typeof en110[k] === 'string'),
+    'W110: 局内外两个前端同口径计算缺项，双语词典成对');
+  await rm(proot, { recursive: true, force: true });
 }
 
 // ── 0.5.0 修复：pre-execute 钩子吞掉瀑布返回值（write/edit 反斜杠路径必崩）──
@@ -5539,6 +5816,93 @@ console.log('== W93/W94/W95. client behavior (badge children / naming / portal t
       && badReport104.failures.some((f) => f.id === 'ink-ok/panel' && f.ratio < 3),
       'W104 负向对照：状态色不混合直接用（原值 2.28:1）时脚本报红，阈值确实在拦');
   }
+}
+
+console.log('== W119. undo_scan degrades to a readable notice without zstd ==');
+{
+  const sess = await import('../lib/session.mjs');
+  // 无 zstd 的 Node（<22.15）上 assertZstd 抛的错必须变成可读提示，而不是 ReferenceError
+  const notice = sess.zstdUnavailableNotice({ code: 'ZSTD_UNSUPPORTED', message: 'x' });
+  let rethrown = false;
+  try { sess.zstdUnavailableNotice(Object.assign(new Error('boom'), { code: 'EOTHER' })); } catch { rethrown = true; }
+  check(notice === 'undo_scan unavailable on this Node version: x' && rethrown,
+    `W119: zstd 缺失返回可读提示、其他错误原样抛出（${notice}）`);
+}
+
+console.log('== W109. plugin auto-discovery defaults ==');
+{
+  const core = await import('../lib/core.mjs');
+  const rootW109 = await mkdtemp(join(tmpdir(), 'dsh-undo-w109-'));
+  const homeW109 = join(rootW109, 'home');
+  const profileW109 = join(rootW109, 'profile');
+  const snapW109 = join(rootW109, 'snaps');
+  const fakeW109 = join(rootW109, 'plugins', 'dsh-fake-w109');
+  const otherW109 = join(rootW109, 'plugins', 'dsh-other-w109');
+  for (const [name, dir] of [['dsh-fake-w109', fakeW109], ['dsh-other-w109', otherW109]]) {
+    await mkdir(join(dir, 'lib'), { recursive: true });
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name, version: '0.1.0' }) + '\n');
+    await writeFile(join(dir, 'lib', 'index.js'), 'export const x = 1;\n');
+  }
+  await mkdir(join(homeW109, 'node_modules'), { recursive: true });
+  await mkdir(profileW109, { recursive: true });
+  await writeFile(join(homeW109, 'settings.yaml'), 'model: w109\n');
+  await writeFile(join(profileW109, 'cordis.patch.yml'), '# patch\n[]\n');
+  await writeFile(join(profileW109, 'package.json'), '{"name":"w109","v":1}\n');
+  const linkW109 = join(homeW109, 'node_modules', 'dsh-fake-w109');
+  await symlink(fakeW109, linkW109, process.platform === 'win32' ? 'junction' : 'dir');
+  // 外层终端可能预设了该环境变量，先摘掉；第 4 条再单独验证
+  const prevEnvW109 = process.env.DSH_PLUGIN_DIRS;
+  delete process.env.DSH_PLUGIN_DIRS;
+  // 开发机的仓库父级目录里可能残留历史夹具的 junction，全局计数会把它算进去。
+  // 断言只认落点在本测试目录内的条目；干净环境（CI）里全局同样只有这一条。
+  const rootLowW109 = rootW109.toLowerCase();
+  const homeScopedW109 = async (c) => (await core.discoverPlugins(c))
+    .filter((p) => String(p.dir).toLowerCase().startsWith(rootLowW109)).map((p) => p.name);
+  check((await homeScopedW109({ homeDir: homeW109 })).join(',') === 'dsh-fake-w109',
+    'W109: missing pluginDirs key discovers 1 junction under the effective home');
+  const cfgW109Empty = core.buildConfig({ profileName: 'web', homeDir: homeW109, profileDir: profileW109, manualDir: join(snapW109, 'manual'), autoDir: join(snapW109, 'auto'), pluginDirs: [] });
+  check((await homeScopedW109(cfgW109Empty)).join(',') === 'dsh-fake-w109',
+    'W109: pluginDirs: [] still auto-detects (was: silently 0)');
+  const cfgW109Explicit = core.buildConfig({ profileName: 'web', homeDir: homeW109, profileDir: profileW109, manualDir: join(snapW109, 'manual'), autoDir: join(snapW109, 'auto'), pluginDirs: [otherW109] });
+  check((await core.discoverPlugins(cfgW109Explicit)).map((p) => p.name).join(',') === 'dsh-other-w109',
+    'W109: explicit whitelist collects only that dir, no junction');
+  process.env.DSH_PLUGIN_DIRS = otherW109;
+  const envNamesW109 = (await core.discoverPlugins({ homeDir: homeW109 })).map((p) => p.name);
+  check(envNamesW109.includes('dsh-other-w109') && !envNamesW109.includes('dsh-fake-w109'),
+    'W109: DSH_PLUGIN_DIRS still merges into the whitelist');
+  // 端到端走真默认：摘掉隔离变量，让 apply 自己发现 home 下的 junction
+  delete process.env.DSH_PLUGIN_DIRS;
+  // 端到端：默认配置下建快照，清单里必须有插件代码
+  const toolsW109 = new Map();
+  const ctxW109 = {
+    tools: { register: (t) => { toolsW109.set(t.name, t); return () => { }; } },
+    systemPrompt: { section: () => () => { } }, get: () => undefined,
+    effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
+  };
+  apply(ctxW109, { manualDir: join(snapW109, 'manual'), autoDir: join(snapW109, 'auto'), homeDir: homeW109, profileDir: profileW109, watch: false, keepAuto: 2 });
+  await waitBaseline(join(snapW109, 'auto'));
+  const runW109 = async (name, args) => (await toolsW109.get(name).execute(args, {}));
+  await runW109('undo_snapshot', { reason: 'w109-auto-discovery' });
+  let snapW109Id = null;
+  for (const d of await readdir(join(snapW109, 'manual'))) {
+    try {
+      const mm = JSON.parse(await readFile(join(snapW109, 'manual', d, 'manifest.json'), 'utf8'));
+      if (mm.reason === 'w109-auto-discovery') { snapW109Id = d; break; }
+    } catch { /* 目录已建、清单未落 */ }
+  }
+  const mW109 = snapW109Id
+    ? JSON.parse(await readFile(join(snapW109, 'manual', snapW109Id, 'manifest.json'), 'utf8'))
+    : null;
+  const pluginFilesW109 = (mW109?.plugins ?? []).reduce((n, p) => n + (p.files ?? []).length, 0);
+  check((mW109?.plugins ?? []).some((p) => p.name === 'dsh-fake-w109' && (p.files ?? []).length > 0),
+    `W109: snapshot manifest captures plugin code files (${pluginFilesW109} file(s))`);
+  const outW109 = await runW109('undo_list', {});
+  const cntW109 = outW109.match(/(\d+) plugin file\(s\)/);
+  check(cntW109 !== null && Number(cntW109[1]) > 0,
+    `W109: undo_list reports the plugin file count (${cntW109 ? cntW109[1] : 'none'})`);
+  if (prevEnvW109 === undefined) delete process.env.DSH_PLUGIN_DIRS; else process.env.DSH_PLUGIN_DIRS = prevEnvW109;
+  await rmdir(linkW109).catch(() => { });
+  await cleanup(rootW109);
 }
 
 console.log(`\n== RESULT: ${pass} passed, ${fail} failed ==`);

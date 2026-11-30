@@ -104,6 +104,7 @@ const {
   crashAdvice,
   listMessageOps,
   undoMessage,
+  restorePayload,
   ensureDesktopShortcut,
   ensureGuardShortcut,
   t,
@@ -508,7 +509,7 @@ const server = createServer(async (req, res) => {
         return send(res, 200, { ok: true, settings: publicSettings(cfg), pruned, settingsFile: cfg.settingsFile, profileName: cfg.profileName ?? null });
       }
       if (method === 'GET' && path === '/api/undo/messages') {
-        const msgs = (await listMessageOps(cfg)).map((m) => ({ id: m.id, messageId: m.messageId ?? null, files: m.files ?? 0, tools: m.tools ?? [], startedAt: m.startedAt ?? null, deleted: m.deleted ?? false }));
+        const msgs = (await listMessageOps(cfg)).map((m) => ({ id: m.id, messageId: m.messageId ?? null, files: m.files ?? 0, tools: m.tools ?? [], startedAt: m.startedAt ?? null, deleted: m.deleted ?? false, legacy: m.legacy === true }));
         return send(res, 200, { ok: true, messages: msgs });
       }
       if (method === 'POST' && path === '/api/undo/message') {
@@ -606,12 +607,12 @@ const server = createServer(async (req, res) => {
         }
         return send(res, 200, { ok: true, switched: true, name: cfg.instanceName, source: cfg.instanceSource, effective: effectivePayload(server.address()?.port ?? null), home: cfg.homeDir ?? null, profile: cfg.profileName ?? null, storeRoot: dirname(cfg.manualDir), settingsFile: cfg.settingsFile, queued: false });
       }
-      if (method === 'POST' && path === '/api/undo/undo') { return send(res, 200, { ok: true, ...await withOpLock(() => restore(cfg, 'undo')) }); }
-      if (method === 'POST' && path === '/api/undo/redo') { return send(res, 200, { ok: true, ...await withOpLock(() => restore(cfg, 'redo')) }); }
+      if (method === 'POST' && path === '/api/undo/undo') { return send(res, 200, restorePayload(await withOpLock(() => restore(cfg, 'undo')))); }
+      if (method === 'POST' && path === '/api/undo/redo') { return send(res, 200, restorePayload(await withOpLock(() => restore(cfg, 'redo')))); }
       if (method === 'POST' && path === '/api/undo/restore') {
         const body = await readJson(req);
         const r = await withOpLock(() => restore(cfg, 'id', body?.snapshot_id, { syncDeps: body?.sync_deps === true }));
-        return send(res, r.ok ? 200 : 400, { ok: r.ok, ...r });
+        return send(res, r.ok ? 200 : 400, restorePayload(r));
       }
       if (method === 'POST' && path === '/api/undo/remove') {
         const body = await readJson(req);

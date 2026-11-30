@@ -54,6 +54,7 @@
       selected: '项已选', deleteSelected: '删除所选', clearSelection: '清除选择', selectOne: '选择该快照',
       showing: '显示', today: '今天', yesterday: '昨天',
       stepAuto: '自动', preState: '撤销点', redacted: '脱敏', truncated: '截断', needsRestart: '需重启',
+      missingFiles: '个文件没采到', snapshotTruncated: '快照已截断',
       note: '备注', tags: '标签', editNote: '编辑备注/标签',
       notePlaceholder: '备注内容（可选）', tagsPlaceholder: '标签，逗号分隔（可选）',
       noteSaved: '备注已保存', noteFailed: '保存失败', noNote: '无备注',
@@ -150,6 +151,7 @@
       selected: 'selected', deleteSelected: 'Delete selected', clearSelection: 'Clear selection', selectOne: 'Select this snapshot',
       showing: 'Showing', today: 'Today', yesterday: 'Yesterday',
       stepAuto: 'auto', preState: 'undo point', redacted: 'redacted', truncated: 'truncated', needsRestart: 'restart needed',
+      missingFiles: 'file(s) not captured', snapshotTruncated: 'snapshot truncated',
       note: 'Note', tags: 'Tags', editNote: 'Edit note/tags',
       notePlaceholder: 'Note (optional)', tagsPlaceholder: 'Tags, comma-separated (optional)',
       noteSaved: 'Note saved', noteFailed: 'Save failed', noNote: 'No note',
@@ -761,7 +763,14 @@
     if (s.redacted?.length) chips.push(`<span class="chip chip-warn">${t('redacted')}</span>`);
     if (s.stepped) chips.push(`<span class="chip">${t('stepAuto')}</span>`);
     if (s.consumed) chips.push(`<span class="chip">${t('preState')}</span>`);
-    if (s.truncated) chips.push(`<span class="chip chip-warn">${t('truncated')}</span>`);
+    const missItems = [];
+    let missTrunc = false;
+    for (const p of (s.plugins ?? [])) {
+      for (const f of (p.skipped ?? [])) missItems.push(`${p.name ? p.name + '/' : ''}${f.path} (${f.reason || 'too-large'})`);
+      if (p.truncated) missTrunc = true;
+    }
+    if (missItems.length) chips.push(`<span class="chip chip-warn" title="${esc(missItems.join('\n'))}">${missItems.length} ${esc(t('missingFiles'))}</span>`);
+    if (missTrunc) chips.push(`<span class="chip chip-warn" title="${esc(t('snapshotTruncated'))}">${esc(t('snapshotTruncated'))}</span>`);
     const tags = (Array.isArray(s.tags) ? s.tags : []).map((x) => `<span class="chip chip-accent">#${esc(x)}</span>`).join('');
     const note = s.note ? `<div class="snap-note">📝 ${esc(s.note)}</div>` : '';
     const checked = state.selected.has(s.id);
@@ -887,8 +896,9 @@
       online: true,
       yes: t('restore'),
       onYes: async () => {
-        await post('/api/undo/restore', { snapshot_id: id });
-        toast(`${t('restoreDone')} ✓ ${id}`, 'ok');
+        const r = await post('/api/undo/restore', { snapshot_id: id });
+        if (r && Array.isArray(r.errors) && r.errors.length > 0 && r.message) toast(r.message, 'err');
+        else toast(`${t('restoreDone')} ✓ ${id}`, 'ok');
         await refresh();
       },
     });
@@ -1120,7 +1130,7 @@
       ? msgs.map((m) => `<div class="inst-card">
           <div class="inst-head"><span class="mono">${esc(m.id)}</span><span class="muted">${esc(fmtTime(m.startedAt))}</span>${m.deleted ? `<span class="chip chip-warn">${esc(t('del'))}</span>` : ''}</div>
           <div class="inst-meta"><span>${m.files} ${esc(t('files'))}</span>${m.messageId ? `<span>msg=${esc(m.messageId)}</span>` : ''}${(m.tools ?? []).length ? `<span>[${esc((m.tools ?? []).join(', '))}]</span>` : ''}</div>
-          <div class="inst-actions"><button type="button" class="btn btn-sm btn-danger" data-mid="${esc(m.id)}">${esc(t('msgUndo'))}</button></div>
+          <div class="inst-actions">${m.legacy ? '' : `<button type="button" class="btn btn-sm btn-danger" data-mid="${esc(m.id)}">${esc(t('msgUndo'))}</button>`}</div>
         </div>`).join('')
       : stateBox('empty', { title: t('msgEmpty') });
     openPanel(`<div class="panel-head"><h3>${esc(t('msgTitle'))}</h3><button type="button" class="close-x" data-close aria-label="${esc(t('close'))}">×</button></div>
