@@ -1966,20 +1966,17 @@ await cleanup(root30);
   check(r1.ok && r1.missing.some((m) => String(m).includes('profile-package.json')) && r1.errors.length === 0,
     `W114: 快照副本缺失进 missing，其余照常恢复（missing=${r1.missing.length}）`);
 
-  // 二、目标文件不可写 → 逐文件隔离：其余文件成功，errors 记到正确路径
+  // 二、写临时文件这一步失败 → 逐文件隔离：其余文件成功，errors 记到正确路径。
+  // 不用只读属性（POSIX 上 rename 覆盖只读文件仍会成功），也不把目标做成目录
+  // （还原前的快照采集会读到目录，EISDIR，macOS 与 ubuntu 的 CI 就是这么挂的）。
+  // 这里占住 <target>.undo-tmp 这个中间路径，写入失败但不碰活文件本身。
   // 用独立快照：上一条已经把 s1 里的 package.json 副本删掉了。
   const sRO = await core.createSnapshot(cfg, 'manual', 'w114-ro');
-  const roTarget = join(profile, 'package.json');
-  await writeFile(roTarget, '{"name":"w114","v":2}\n');
-  if (process.platform === 'win32') {
-    await chmod(roTarget, 0o444); // Windows 上覆盖只读文件的 rename 会 EPERM
-  } else {
-    // POSIX 上 rename 不受文件权限限制（只看目录），换成同名目录制造同类写失败
-    await rm(roTarget, { force: true });
-    await mkdir(roTarget);
-  }
+  await writeFile(join(profile, 'package.json'), '{"name":"w114","v":2}\n');
+  const blockedTmp = join(profile, 'package.json.undo-tmp');
+  await mkdir(blockedTmp);
   const r2 = await core.restore(cfg, 'id', sRO.id);
-  if (process.platform === 'win32') await chmod(roTarget, 0o644); else await rm(roTarget, { recursive: true, force: true });
+  await rm(blockedTmp, { recursive: true, force: true });
   check(r2.ok && (r2.errors ?? []).some((e) => String(e.path).includes('profile-package.json'))
     && r2.restored.includes('home-settings.yaml') && r2.restored.includes('profile-cordis.patch.yml'),
     `W114: 写盘失败被隔离（errors=${(r2.errors ?? []).length}，其余仍恢复）`);
@@ -5855,9 +5852,16 @@ console.log('== W109. plugin auto-discovery defaults ==');
   delete process.env.DSH_PLUGIN_DIRS;
   // 开发机的仓库父级目录里可能残留历史夹具的 junction，全局计数会把它算进去。
   // 断言只认落点在本测试目录内的条目；干净环境（CI）里全局同样只有这一条。
+  // Windows CI 的 TEMP 是 8.3 短名（RUNNER~1），junction 的落点却是长名，
+  // 只按短名比较会把条目全过滤掉（2026-11-30 CI 实测），两种形态都要认。
   const rootLowW109 = rootW109.toLowerCase();
+  const rootRealW109 = (await realpath(rootW109)).toLowerCase();
   const homeScopedW109 = async (c) => (await core.discoverPlugins(c))
-    .filter((p) => String(p.dir).toLowerCase().startsWith(rootLowW109)).map((p) => p.name);
+    .filter((p) => {
+      const d = String(p.dir).toLowerCase();
+      return d.startsWith(rootLowW109) || d.startsWith(rootRealW109);
+    })
+    .map((p) => p.name);
   check((await homeScopedW109({ homeDir: homeW109 })).join(',') === 'dsh-fake-w109',
     'W109: missing pluginDirs key discovers 1 junction under the effective home');
   const cfgW109Empty = core.buildConfig({ profileName: 'web', homeDir: homeW109, profileDir: profileW109, manualDir: join(snapW109, 'manual'), autoDir: join(snapW109, 'auto'), pluginDirs: [] });
