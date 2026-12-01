@@ -4096,6 +4096,38 @@ console.log('== W52. #49 host-internal package pollution in the profile root =='
 // 夹具必须像 W48 那样起子进程：子进程在 import 之前拿到 DSH_ROOT=临时产品树，宿主
 // 版本才会走 install-anchor 来源。反过来，「宿主版本不可读」这条只能在进程内跑——
 // 合成包名保证任何真实宿主树里都读不到，这也正是生产上「读不到就不放行」的兜底路径。
+// A plain Node doctor must read package metadata from an Electron ASAR archive.
+// This fixture is red without archive parsing, install-root discovery, or the node_modules path component.
+console.log('== W68. #49 ASAR host package metadata ==');
+{
+  const root = await mkdtemp(join(tmpdir(), 'dsh-undo-w68-asar-'));
+  const install = join(root, 'DeepSeek Harness');
+  const archive = join(install, 'resources', 'app.asar');
+  const rootPayload = Buffer.from(JSON.stringify({ name: 'dsh', version: '0.2.2-rc.1' }) + '\n');
+  const payload = Buffer.from(JSON.stringify({ name: '@deepseek-ai/dsh-undo-w68-asar-probe', version: '1.2.3' }) + '\n');
+  const probe = { files: { 'package.json': { size: payload.length, offset: String(rootPayload.length) } } };
+  const tree = { files: { dsh: { files: { 'package.json': { size: rootPayload.length, offset: '0' }, node_modules: { files: { '@deepseek-ai': { files: { 'dsh-undo-w68-asar-probe': probe } } } } } } } };
+  const metadata = Buffer.from(JSON.stringify(tree));
+  const header = Buffer.alloc(16);
+  header.writeUInt32LE(4, 0);
+  header.writeUInt32LE(metadata.length + 8, 4);
+  header.writeUInt32LE(metadata.length + 4, 8);
+  header.writeUInt32LE(metadata.length, 12);
+  await mkdir(dirname(archive), { recursive: true });
+  await writeFile(archive, Buffer.concat([header, metadata, rootPayload, payload]));
+  const previous = process.env.DSH_INSTALL_DIR;
+  process.env.DSH_INSTALL_DIR = install;
+  try {
+    const health = await import('../lib/health.mjs');
+    const actual = await health.readHostVersion('@deepseek-ai/dsh-undo-w68-asar-probe');
+    check(actual.version === '1.2.3' && actual.source === 'desktop-tree',
+      'W68: desktop ASAR package version is readable through plain Node');
+  } finally {
+    if (previous === undefined) delete process.env.DSH_INSTALL_DIR; else process.env.DSH_INSTALL_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
 console.log('== W68. #49 six-state host-internal judgement ==');
 {
   const core68 = await import('../lib/core.mjs');
