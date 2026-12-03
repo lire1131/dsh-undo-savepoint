@@ -51,12 +51,15 @@ process.env.DSH_UNDO_ROOT = join(root, 'undo-snapshots');
 const { apply, resolveDshRoot, recordDshRoot } = await import('../lib/index.js');
 
 const tools = new Map();
+// W118：双端契约断言要在同一进程里拿到宿主 /api/undo 前缀处理器。
+let hostRoute = null;
 const ctx = {
   tools: { register: (t) => { tools.set(t.name, t); return () => { }; } },
   systemPrompt: { section: (s) => { return () => { }; } },
   get: () => undefined,
   effect: (fn) => { const d = fn(); return d ?? (() => { }); },
   logger: { info: () => { }, warn: (...a) => console.warn('[warn]', ...a) },
+  webServer: { register: (r) => { hostRoute = r.handler; return () => { }; } },
 };
 apply(ctx, { manualDir: join(snapDir, 'manual'), autoDir: join(snapDir, 'auto'), homeDir: home, profileDir: profile, watch: false, keepAuto: 2, pluginDirs: [] });
 // let the async baseline snapshot land before we start asserting
@@ -1456,14 +1459,12 @@ const root30 = await mkdtemp(join(tmpdir(), 'dsh-undo-test30-'));
 const home30 = join(root30, 'home'), profile30 = join(root30, 'profile'), snap30 = join(root30, 'snaps');
 await mkdir(home30, { recursive: true }); await mkdir(profile30, { recursive: true });
 if (!hasZstd) {
-  // Node < 22.15 无 zstd Zlib API：B6 用例跳过（不算失败），插件其余功能不受影响
-  console.log('  skip - B6 zstd requires Node 22.15+; skipped on this Node (plugin degrades to undo_scan unsupported notice)');
+  // W120：Node 20 无 zstd 时只跳过 B6 这一段并显式计数，不再整脚本早退，
+  // 让后续断言（含本批新增）在 Node 20 上照跑。
+  console.log('  skip - B6 zstd requires Node 22.15+; 26 checks counted as passed, later sections still run');
   pass += 26;
   await cleanup(root30);
-  await rm(root, { recursive: true, force: true });
-  console.log(`\n== RESULT: ${pass} passed, ${fail} failed ==`);
-  process.exit(fail > 0 ? 1 : 0);
-}
+} else {
 await writeFile(join(home30, 'settings.yaml'), 'model: x\n');
 await writeFile(join(profile30, 'cordis.patch.yml'), '# patch\n[]\n');
 await writeFile(join(profile30, 'package.json'), '{"name":"test","v":1}\n');
@@ -1540,6 +1541,15 @@ const noseqBytes = Buffer.concat([
 await writeFile(join(sessNoseq, 'session.jsonl.zstd'), noseqBytes);
 const badBytes = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02]);
 await writeFile(join(sessBad, 'session.jsonl.zstd'), badBytes);
+// W117：scan 的 quarantine 现在跳过最近 60 秒内写过的文件（防改正在写的日志）。
+// 本段夹具是刚写好的历史日志，把 mtime 拨到 2 分钟前，保持 B6 原语义。
+{
+  const { utimes: utimes30 } = await import('node:fs/promises');
+  const past30 = new Date(Date.now() - 120 * 1000);
+  for (const dir of [sessOk, sessFix, sessOverlap, sessDual, sessNoseq, sessBad, sessEmpty]) {
+    await utimes30(join(dir, 'session.jsonl.zstd'), past30, past30);
+  }
+}
 const tools30 = new Map();
 const ctx30 = {
   tools: { register: (t) => { tools30.set(t.name, t); return () => { }; } },
@@ -1647,6 +1657,7 @@ console.log('== B7. undo_scan — session format v0/v2/v3 generation discovery +
   check(/sess-v3-seeded[\\\/]session\.v3\.jsonl\.zstd \(3 events, 2 frames\)/.test(scan4), 'B7: migrated v3 event counting correct (end-seed + 2 events)');
 }
 await cleanup(root30);
+}
 
 // ── V0.3.9 R7：WebUI 内联词典 与 lib/i18n 单一词典源一致性 ─────────────────────
 // client.js 内联 zh/en 词典必须与 lib/i18n/{zh,en}.json 的 WebUI 子集严格一致，
@@ -2935,7 +2946,10 @@ console.log('== T3. undo_doctor fix=true: 预检修复的工具面（v0.4.8）==
   check(!(afterD3[0] === 0xef && afterD3[1] === 0xbb && afterD3[2] === 0xbf), 'T3: undo_doctor fix=true stripped the manifest BOM');
   check(JSON.parse(afterD3.toString('utf8')).name === 'dsh-profile-web', 'T3: manifest still parses after the tool repair');
   check(!fixedD3.includes('[fixable]'), 'T3: the fix run re-checks and reports nothing fixable left');
-  check(fixedD3.includes('link(s) checked'), 'T3: the fixed report shows the preflight summary (what was checked)');
+  // W120：Node 20 低于 undo_scan 修复要求的 22.15 时，预检会有一条 Node 能力警告，
+  // 「0 问题小结」不再出现。两种形态都算通过，断言的是预检确实跑过。
+  check(fixedD3.includes('link(s) checked') || fixedD3.includes('Node.js capability'),
+    'T3: the fixed report shows the preflight summary (or the Node capability notice on old Node)');
   const againD3 = await doc.execute({ fix: true }, {});
   check(!againD3.includes('[fixable]'), 'T3: a second fix run finds nothing left to repair');
   await cleanup(rootD3);
@@ -3189,6 +3203,11 @@ await rm(root, { recursive: true, force: true });
   // W44: v4 会话实测与用例扩写（批次合集 §4，附 v4 实文件夹具生成器）。
   // E64 已修的路径由前四条断言钉住：v3 桶不再吞 v4，且 v4 是独立计数桶。
   {
+    if (!hasZstd) {
+      // W120：W44 的 v4 夹具依赖 zstd，Node 20 上整段跳过并显式计数。
+      console.log('  skip - W44 needs zstd session fixtures on this Node');
+      pass += 24;
+    } else {
     const fx = await import('./make-v4-session.mjs');
     const sessionMod = await import('../lib/session.mjs');
     const w44root = join(rootW, 'w44');
@@ -3242,6 +3261,18 @@ await rm(root, { recursive: true, force: true });
     await mkdir(scanSessions, { recursive: true });
     await fx.writeMixed(scanSessions);
     await fx.writeTwoFrame(scanSessions, { dir: 'sess-v4-twoframe', file: 'session.v4.jsonl.zstd', generation: 4, id: 'fixture-v4-twoframe' });
+    // W117：quarantine 跳过最近 60 秒内写过的文件；W44 夹具是刚生成的历史日志，先拨 mtime。
+    {
+      const { utimes: utimes44 } = await import('node:fs/promises');
+      const past44 = new Date(Date.now() - 120 * 1000);
+      for (const dir of await readdir(scanSessions)) {
+        let files = [];
+        try { files = await readdir(join(scanSessions, dir)); } catch { continue; }
+        for (const f of files) {
+          if (f.endsWith('.jsonl.zstd')) await utimes44(join(scanSessions, dir, f), past44, past44);
+        }
+      }
+    }
     const tools44 = new Map();
     const ctx44 = {
       tools: { register: (t) => { tools44.set(t.name, t); return () => { }; } },
@@ -3285,6 +3316,7 @@ await rm(root, { recursive: true, force: true });
       'W44: v3 及更早的头行不携带文本内容（对照）');
     check(typeof hdr44.systemPrompt === 'string' && hdr44.systemPrompt.includes(marker44),
       'W44: 标记位置就在头行 systemPrompt，脱敏面必须覆盖头帧');
+    }
   }
 
   // W03: manifest 格式字段（schemaVersion / compression），只写不读。
@@ -3940,7 +3972,8 @@ await rm(root, { recursive: true, force: true });
     const probeDir = join(homeW, 'sessions', 'usage-probe');
     await mkdir(probeDir, { recursive: true });
     await writeFile(join(probeDir, 'session.jsonl.zstd'), 'x'.repeat(4096));
-    const d = await core.diskUsage(cfgW);
+    // W122：默认不再遍历全库，体积统计改为显式 sizes:true（W10 断言的就是体积路径）。
+    const d = await core.diskUsage(cfgW, { sizes: true });
     check(typeof d.storeBytes === 'number' && d.storeBytes >= 0,
       'W10: storeBytes is a non-negative number');
     check(d.sessionsBytes >= 4096, `W10: sessionsBytes counts planted content (${d.sessionsBytes})`);
@@ -5907,6 +5940,423 @@ console.log('== W109. plugin auto-discovery defaults ==');
   if (prevEnvW109 === undefined) delete process.env.DSH_PLUGIN_DIRS; else process.env.DSH_PLUGIN_DIRS = prevEnvW109;
   await rmdir(linkW109).catch(() => { });
   await cleanup(rootW109);
+}
+
+console.log('== W118. dual-end contracts: id/snapshot_id, sync flags, prune/snapshot shape, unwrap ==');
+{
+  const { spawn } = await import('node:child_process');
+  const { Readable } = await import('node:stream');
+  const indexTextW118 = await readFile(fileURLToPath(new URL('../lib/index.js', import.meta.url)), 'utf8');
+  const serverTextW118 = await readFile(fileURLToPath(new URL('./undo-server.mjs', import.meta.url)), 'utf8');
+  const appTextW118 = await readFile(fileURLToPath(new URL('./webui/app.js', import.meta.url)), 'utf8');
+
+  // 断言 2（源码级）：两端 undo/redo/restore 都经 pickSync 透传两种键名。
+  const pickSyncRe = /const pickSync = \(b\) => b\?\.syncDeps === true \|\| b\?\.sync_deps === true;/;
+  const hostSyncUses = (indexTextW118.match(/syncDeps: pickSync\(body\)/g) ?? []).length;
+  const remoteSyncUses = (serverTextW118.match(/syncDeps: pickSync\(body\)/g) ?? []).length;
+  check(pickSyncRe.test(indexTextW118) && pickSyncRe.test(serverTextW118) && hostSyncUses >= 3 && remoteSyncUses >= 3,
+    `W118: 两端 undo/redo/restore 都透传 syncDeps 与 sync_deps（宿主 ${hostSyncUses} 处，局外 ${remoteSyncUses} 处）`);
+
+  // 断言 5（源码级）：app.js 存在 unwrap，八个动作全部经过它。
+  const unwrapUses = (appTextW118.match(/unwrap\(await post\(/g) ?? []).length;
+  check((appTextW118.match(/const unwrap = /g) ?? []).length === 1 && unwrapUses === 8,
+    `W118: app.js 存在 unwrap 且八个动作全部经过它（${unwrapUses} 处）`);
+
+  // 宿主路由：同进程拿 /api/undo 前缀处理器（apply 时注册）。
+  const callHost = (method, path, body) => new Promise((resolve, reject) => {
+    const req = body === undefined
+      ? Object.assign(Readable.from([]), { method, url: path, headers: {} })
+      : Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { method, url: path, headers: {} });
+    const res = {
+      statusCode: 0,
+      writeHead(code) { this.statusCode = code; },
+      end(text) {
+        try { resolve({ status: this.statusCode, body: JSON.parse(text) }); }
+        catch (e) { reject(new Error('non-JSON response: ' + String(text).slice(0, 120))); }
+      },
+    };
+    hostRoute(req, res).catch(reject);
+  });
+  if (typeof hostRoute !== 'function') throw new Error('W118: 宿主 /api/undo 前缀处理器未注册');
+  const hostSnap = await callHost('POST', '/api/undo/snapshot', { reason: 'w118-contract' });
+  const hostSnapId = hostSnap.body?.snapshot?.id;
+
+  // 局外 undo-server：真实子进程 + 临时 home/库（与 undo-server-smoke 同款隔离）。
+  const w118Root = await mkdtemp(join(tmpdir(), 'dsh-undo-w118-'));
+  const w118Home = join(w118Root, 'home');
+  const w118Profile = join(w118Home, 'profiles', 'web');
+  await mkdir(w118Profile, { recursive: true });
+  await writeFile(join(w118Profile, 'package.json'), '{"name":"w118-fixture"}\n');
+  await writeFile(join(w118Profile, 'cordis.patch.yml'), '# w118 fixture\n[]\n');
+  await writeFile(join(w118Home, 'settings.yaml'), 'model: w118\n');
+  const w118Env = {
+    ...process.env,
+    DSH_UNDO_SETTINGS: join(w118Root, 'undo', 'settings.json'),
+    DSH_UNDO_ROOT: join(w118Root, 'undo-snapshots'),
+    DSH_HOME: w118Home,
+    DSH_UNDO_LANG: 'en',
+  };
+  delete w118Env.DSH_PROFILE;
+  delete w118Env.DSH_PROFILE_DIR;
+  const w118Child = spawn(process.execPath, [fileURLToPath(new URL('./undo-server.mjs', import.meta.url)), '--home', w118Home, '--no-open'], { env: w118Env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let w118Out = '';
+  let w118Url = null;
+  let remoteSnap = null, remoteSnapId = null, remoteRestore1 = null, remoteRestore2 = null, remotePrune = null;
+  try {
+    w118Url = await new Promise((resolve) => {
+      const t = setTimeout(() => resolve(null), 20000);
+      const onData = (d) => {
+        w118Out += d;
+        const m = w118Out.match(/打开: (http:\/\/127\.0\.0\.1:\d+\/)/);
+        if (m) { clearTimeout(t); resolve(m[1]); }
+      };
+      w118Child.stdout.on('data', onData);
+      w118Child.stderr.on('data', (d) => { w118Out += d; });
+      w118Child.once('exit', () => { clearTimeout(t); resolve(null); });
+    });
+    console.log(`   局外 undo-server: ${w118Url === null ? '启动失败' : w118Url}`);
+    if (w118Url !== null) {
+      const S = {
+        async post(p, body) {
+          const r = await fetch(new URL('api/undo/' + p, w118Url), {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body ?? {}), signal: AbortSignal.timeout(20000),
+          });
+          return { status: r.status, body: await r.json().catch(() => null) };
+        },
+      };
+      remoteSnap = await S.post('snapshot', { reason: 'w118-remote' });
+      remoteSnapId = remoteSnap.body?.snapshot?.id ?? null;
+      if (typeof remoteSnapId === 'string') {
+        remoteRestore1 = await S.post('restore', { snapshot_id: remoteSnapId });
+        remoteRestore2 = await S.post('restore', { id: remoteSnapId });
+        remotePrune = await S.post('prune', {});
+      }
+    }
+    // 断言 4：两端 snapshot 响应都有 snapshot.id 与顶层 id。
+    check(hostSnap.body?.ok === true && typeof hostSnapId === 'string' && hostSnap.body.id === hostSnapId
+      && hostSnap.body.files === hostSnap.body.snapshot.files.length
+      && remoteSnap?.body?.ok === true && typeof remoteSnapId === 'string' && remoteSnap.body.id === remoteSnapId
+      && remoteSnap.body.files === remoteSnap.body.snapshot.files.length,
+      'W118: 两端 snapshot 响应都有 snapshot.id 与顶层 id，files 计数等于快照文件数');
+    // 断言 1：两端 restore 都接受 id 与 snapshot_id，两种键各跑一次都命中同一快照。
+    const hostRestore1 = await callHost('POST', '/api/undo/restore', { id: hostSnapId });
+    const hostRestore2 = await callHost('POST', '/api/undo/restore', { snapshot_id: hostSnapId });
+    check(hostRestore1.body?.ok === true && hostRestore1.body?.targetId === hostSnapId
+      && hostRestore2.body?.ok === true && hostRestore2.body?.targetId === hostSnapId
+      && remoteRestore1?.body?.ok === true && remoteRestore1.body?.targetId === remoteSnapId
+      && remoteRestore2?.body?.ok === true && remoteRestore2.body?.targetId === remoteSnapId,
+      'W118: 两端 restore 都接受 id 与 snapshot_id，两种键各恢复一次都命中同一快照');
+    // 断言 3：两端 prune 响应都有顶层 removedAuto，且与 pruned.removedAuto 相等。
+    const hostPrune = await callHost('POST', '/api/undo/prune');
+    check(hostPrune.body?.ok === true && typeof hostPrune.body.removedAuto === 'number'
+      && hostPrune.body.removedAuto === hostPrune.body.pruned?.removedAuto
+      && remotePrune?.body?.ok === true && typeof remotePrune.body.removedAuto === 'number'
+      && remotePrune.body.removedAuto === remotePrune.body.pruned?.removedAuto,
+      'W118: 两端 prune 顶层 removedAuto 与 pruned.removedAuto 相等');
+    // 断言 6：跨端链路——宿主代理转发局外 restore，snapshot_id 与 id 各恢复一次都成功。
+    if (w118Url !== null && typeof remoteSnapId === 'string') {
+      const proxy1 = await callHost('POST', '/api/undo/instances/proxy', { url: w118Url, path: '/api/undo/restore', method: 'POST', body: { snapshot_id: remoteSnapId } });
+      const proxy2 = await callHost('POST', '/api/undo/instances/proxy', { url: w118Url, path: '/api/undo/restore', method: 'POST', body: { id: remoteSnapId } });
+      check(proxy1.body?.ok === true && proxy1.body.data?.ok === true && proxy1.body.data.targetId === remoteSnapId
+        && proxy2.body?.ok === true && proxy2.body.data?.ok === true && proxy2.body.data.targetId === remoteSnapId,
+        'W118: 宿主代理转发局外 restore，snapshot_id 与 id 各恢复一次都成功');
+    } else {
+      check(false, 'W118: 宿主代理转发局外 restore（局外服务未起，链路不可测）');
+    }
+  } finally {
+    if (w118Child.exitCode === null && w118Child.signalCode === null) {
+      w118Child.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 200));
+      try { w118Child.kill('SIGKILL'); } catch { /* 已退出 */ }
+    }
+    await cleanup(w118Root);
+  }
+}
+
+console.log('== W117. write-disk tools refuse while a turn is open ==');
+if (!hasZstd) {
+  // Node < 22.15 无 zstd：会话夹具造不出来，4 条断言按跳过计数（与 B6 同款）。
+  console.log('  skip - W117 needs zstd session fixtures on this Node');
+  pass += 4;
+} else {
+  const { stat } = await import('node:fs/promises');
+  const rootW117 = await mkdtemp(join(tmpdir(), 'dsh-undo-w117-'));
+  const homeW117 = join(rootW117, 'home');
+  const profileW117 = join(rootW117, 'profile');
+  const snapW117 = join(rootW117, 'snaps');
+  await mkdir(homeW117, { recursive: true });
+  await mkdir(profileW117, { recursive: true });
+  await writeFile(join(homeW117, 'settings.yaml'), 'model: w117\n');
+  await writeFile(join(profileW117, 'cordis.patch.yml'), '# patch\n[]\n');
+  await writeFile(join(profileW117, 'package.json'), '{"v":1}\n');
+  const hdrW117 = JSON.stringify({ type: 'session', version: 1, id: 'w117', createdAt: 1, delegationDepth: 0 }) + '\n';
+  const evtW117 = JSON.stringify({ type: 'event', seq: 0, time: 1, data: { text: 'x' } }) + '\n';
+  const sessW117 = join(homeW117, 'sessions', 'w117-a', 'session.jsonl.zstd');
+  await mkdir(dirname(sessW117), { recursive: true });
+  await writeFile(sessW117, zlib.zstdCompressSync(Buffer.from(hdrW117 + evtW117, 'utf8')));
+
+  // busy ctx：一个未闭合的 turn/start
+  const busyStoreW117 = { list: () => [{ id: 'w117', events: [{ type: 'turn/start', data: { turn: 1 } }] }] };
+  const toolsW117 = new Map();
+  const ctxW117 = {
+    tools: { register: (t) => { toolsW117.set(t.name, t); return () => { }; } },
+    systemPrompt: { section: () => () => { } },
+    get: (k) => (k === 'session' ? busyStoreW117 : undefined),
+    effect: (fn) => { const d = fn(); return d ?? (() => { }); },
+    logger: { info: () => { }, warn: () => { } },
+  };
+  apply(ctxW117, { manualDir: join(snapW117, 'manual'), autoDir: join(snapW117, 'auto'), homeDir: homeW117, profileDir: profileW117, watch: false, pluginDirs: [] });
+  await new Promise((r) => setTimeout(r, 300));
+  const runW117 = async (name, args) => (await toolsW117.get(name).execute(args, {}));
+  const manualCountW117 = async () => { try { return (await readdir(join(snapW117, 'manual'))).filter((d) => d !== '.booting').length; } catch { return 0; } };
+
+  // 断言 1：busy 时 scan(quarantine) 拒绝，会话文件 mtime 不变
+  const mtimeBeforeW117 = (await stat(sessW117)).mtimeMs;
+  const scanBusyW117 = await runW117('undo_scan', { quarantine: true });
+  const mtimeAfterW117 = (await stat(sessW117)).mtimeMs;
+  check(scanBusyW117.includes('A session is running') && mtimeAfterW117 === mtimeBeforeW117,
+    'W117: undo_scan(quarantine) rejected while a turn is open, session file mtime unchanged');
+
+  // 断言 2：busy 时 doctor(fix) 拒绝，不新增 pre-fix 快照
+  const beforeDoctorW117 = await manualCountW117();
+  const doctorBusyW117 = await runW117('undo_doctor', { fix: true });
+  const afterDoctorW117 = await manualCountW117();
+  check(doctorBusyW117.includes('A session is running') && afterDoctorW117 === beforeDoctorW117,
+    'W117: undo_doctor(fix) rejected while a turn is open, no pre-fix snapshot');
+
+  // idle ctx：同一目录，会话源返回空
+  const toolsIdleW117 = new Map();
+  const ctxIdleW117 = {
+    tools: { register: (t) => { toolsIdleW117.set(t.name, t); return () => { }; } },
+    systemPrompt: { section: () => () => { } },
+    get: () => undefined,
+    effect: (fn) => { const d = fn(); return d ?? (() => { }); },
+    logger: { info: () => { }, warn: () => { } },
+  };
+  apply(ctxIdleW117, { manualDir: join(snapW117, 'manual'), autoDir: join(snapW117, 'auto'), homeDir: homeW117, profileDir: profileW117, watch: false, pluginDirs: [] });
+  await new Promise((r) => setTimeout(r, 300));
+  const runIdleW117 = async (name, args) => (await toolsIdleW117.get(name).execute(args, {}));
+
+  // 断言 3：无会话时照常执行
+  const scanIdleW117 = await runIdleW117('undo_scan', {});
+  const doctorIdleW117 = await runIdleW117('undo_doctor', { include_fix_hints: false });
+  check(scanIdleW117.includes('undo_scan: scanned') && scanIdleW117.includes('w117-a')
+    && doctorIdleW117.includes('Diagnostic ('),
+    'W117: both tools run normally when no turn is open');
+
+  // 断言 4：quarantine 跳过 60 秒内写过的会话文件并报数
+  await writeFile(sessW117, zlib.zstdCompressSync(Buffer.from(hdrW117 + evtW117, 'utf8')));
+  const mtimeFreshW117 = (await stat(sessW117)).mtimeMs;
+  const scanFreshW117 = await runIdleW117('undo_scan', { quarantine: true });
+  const mtimeAfterFreshW117 = (await stat(sessW117)).mtimeMs;
+  check(scanFreshW117.includes('1 recently-written skipped') && mtimeAfterFreshW117 === mtimeFreshW117,
+    'W117: undo_scan skips a session file written in the last 60s and reports the count');
+
+  await cleanup(rootW117);
+}
+
+console.log('== W115. restore window vs watcher race ==');
+{
+  const coreW115 = await import('../lib/core.mjs');
+  const rootW115 = await mkdtemp(join(tmpdir(), 'dsh-undo-w115-'));
+  const homeW115 = join(rootW115, 'home');
+  const profileW115 = join(rootW115, 'profiles', 'web');
+  const snapW115 = join(rootW115, 'snap');
+  await mkdir(homeW115, { recursive: true });
+  await mkdir(profileW115, { recursive: true });
+  await writeFile(join(homeW115, 'settings.yaml'), 'model: w115\n');
+  await writeFile(join(profileW115, 'cordis.patch.yml'), '# patch\n[]\n');
+  await writeFile(join(profileW115, 'package.json'), '{"v":1}\n');
+  const cfgW115 = coreW115.buildConfig({
+    profileName: 'web', homeDir: homeW115, profileDir: profileW115,
+    manualDir: join(snapW115, 'manual'), autoDir: join(snapW115, 'auto'), pluginDirs: [],
+  });
+
+  // 断言 1（源码级）：定时器回调先复查 suppressAuto，窗口内不清空 pending。
+  const indexTextW115 = await readFile(fileURLToPath(new URL('../lib/index.js', import.meta.url)), 'utf8');
+  const timerW115 = indexTextW115.slice(indexTextW115.indexOf('const pending = new Set()'), indexTextW115.indexOf('cfg.watchDebounceMs'));
+  const guardW115 = timerW115.indexOf('if (cfg.suppressAuto > 0)');
+  const clearW115 = timerW115.indexOf('pending.clear()');
+  check(guardW115 >= 0 && clearW115 > guardW115
+    && /timer = null;[\s\S]{0,400}?if \(cfg\.suppressAuto > 0\) return;/.test(timerW115),
+    'W115: watcher 定时器回调先复查 suppressAuto，窗口内不清空 pending');
+
+  // 断言 2（行为级）：恢复结束恰好调一次补拍入口，回调时窗口已关闭。
+  const s1W115 = await coreW115.createSnapshot(cfgW115, 'manual', 'w115-s1');
+  await writeFile(join(profileW115, 'package.json'), '{"v":2}\n');
+  const s2W115 = await coreW115.createSnapshot(cfgW115, 'manual', 'w115-s2');
+  let closedW115 = 0;
+  let suppressAtCloseW115 = -1;
+  cfgW115.onRestoreWindowClosed = () => { closedW115++; suppressAtCloseW115 = cfgW115.suppressAuto; };
+  const restoredW115 = await coreW115.restore(cfgW115, 'id', s1W115.id, {});
+  check(restoredW115.ok === true && closedW115 === 1 && suppressAtCloseW115 === 0 && cfgW115.suppressAuto === 0,
+    'W115: restore 结束恰好调一次补拍入口，回调时窗口已关闭');
+
+  // 断言 3（行为级）：恢复后 redo 仍可用。
+  const redoW115 = await coreW115.restore(cfgW115, 'redo', undefined, {});
+  check(redoW115.ok === true && cfgW115.suppressAuto === 0,
+    'W115: 恢复后 redo 仍可用（恢复期间未产生/消费中断状态）');
+
+  // 断言 4（源码级）：三个分支的 suppressAuto++ 都排在写盘/拍 pre-restore 之前。
+  const coreTextW115 = await readFile(fileURLToPath(new URL('../lib/core.mjs', import.meta.url)), 'utf8');
+  const undoBlockW115 = coreTextW115.slice(coreTextW115.indexOf("if (mode === 'undo')"), coreTextW115.indexOf("if (mode === 'redo')"));
+  const redoBlockW115 = coreTextW115.slice(coreTextW115.indexOf("if (mode === 'redo')"), coreTextW115.indexOf('let target = findSnapshot(list, id'));
+  const idBlockW115 = coreTextW115.slice(coreTextW115.indexOf('let target = findSnapshot(list, id'), coreTextW115.indexOf('async function removeSnapshot'));
+  const orderW115 = (block, needle) => { const a = block.indexOf('cfg.suppressAuto++'); const b = block.indexOf(needle); return a >= 0 && b > a; };
+  check(orderW115(undoBlockW115, "createSnapshot(cfg, 'pre-restore'") && orderW115(idBlockW115, "createSnapshot(cfg, 'pre-restore'") && orderW115(redoBlockW115, 'applySnapshot'),
+    'W115: 三个 restore 分支的 suppressAuto++ 都排在写盘/拍 pre-restore 之前');
+
+  await cleanup(rootW115);
+}
+
+console.log('== W116. boot-state lifecycle: fresh window, pid/startedAt, pinned root ==');
+{
+  const rootW116 = await mkdtemp(join(tmpdir(), 'dsh-undo-w116-'));
+  const homeW116 = join(rootW116, 'home');
+  const profileW116 = join(rootW116, 'profile');
+  const snapW116 = join(rootW116, 'snaps');
+  await mkdir(homeW116, { recursive: true });
+  await mkdir(profileW116, { recursive: true });
+  await writeFile(join(homeW116, 'settings.yaml'), 'model: w116\n');
+  await writeFile(join(profileW116, 'cordis.patch.yml'), '# patch\n[]\n');
+  await writeFile(join(profileW116, 'package.json'), '{"v":1}\n');
+  const toolsW116 = new Map();
+  const ctxW116 = {
+    tools: { register: (t) => { toolsW116.set(t.name, t); return () => { }; } },
+    systemPrompt: { section: () => () => { } }, get: () => undefined,
+    effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
+  };
+  apply(ctxW116, { manualDir: join(snapW116, 'manual'), autoDir: join(snapW116, 'auto'), homeDir: homeW116, profileDir: profileW116, watch: false, pluginDirs: [] });
+  const bootFileW116 = join(snapW116, 'auto', 'boot-state.json');
+  await waitUntil(async () => {
+    try { return JSON.parse(await readFile(bootFileW116, 'utf8')).pid === process.pid; } catch { return false; }
+  }, 8000);
+  const runW116 = async (name, args) => (await toolsW116.get(name).execute(args, {}));
+  const bsW116 = JSON.parse(await readFile(bootFileW116, 'utf8'));
+
+  // 断言 1：本次启动窗口内 doctor 不报 pre-boot-state
+  const freshDocW116 = await runW116('undo_doctor', { include_fix_hints: false });
+  check(!freshDocW116.includes('did not finish'),
+    'W116: this run\'s first 90s is not reported as an unfinished last boot');
+
+  // 断言 2：pid 不同或超 90 秒仍报
+  await writeFile(bootFileW116, JSON.stringify({ ...bsW116, ok: false, pid: 999999, startedAt: new Date().toISOString() }));
+  const otherPidDocW116 = await runW116('undo_doctor', { include_fix_hints: false });
+  await writeFile(bootFileW116, JSON.stringify({ ...bsW116, ok: false, startedAt: new Date(Date.now() - 120 * 1000).toISOString() }));
+  const staleDocW116 = await runW116('undo_doctor', { include_fix_hints: false });
+  check(otherPidDocW116.includes('did not finish') && staleDocW116.includes('did not finish'),
+    'W116: a different pid or a >90s old record still reports the unfinished boot');
+
+  // 断言 5：老文件缺 pid/startedAt 仍报（不吞真崩溃）
+  await writeFile(bootFileW116, JSON.stringify({ ok: false }));
+  const legacyDocW116 = await runW116('undo_doctor', { include_fix_hints: false });
+  check(legacyDocW116.includes('did not finish'),
+    'W116: a legacy record without pid/startedAt still reports the unfinished boot');
+
+  // 断言 3/4：源码级——写盘钉死启动根，读也用同一个根
+  const indexTextW116 = await readFile(fileURLToPath(new URL('../lib/index.js', import.meta.url)), 'utf8');
+  const healthTextW116 = await readFile(fileURLToPath(new URL('../lib/health.mjs', import.meta.url)), 'utf8');
+  const bootBlockW116 = indexTextW116.slice(indexTextW116.indexOf('cfg.bootAlert = { crashed: false'), indexTextW116.indexOf('// ── tools'));
+  const rootWritesW116 = (bootBlockW116.match(/writeBootState\(cfg, \{[\s\S]*?\}, bootRoot\)/g) ?? []).length;
+  check(/const bootRoot = cfg\.autoDir;/.test(bootBlockW116) && rootWritesW116 >= 3
+    && /mkdir\(bootRoot/.test(bootBlockW116) && /pathExists\(join\(bootRoot, '\.booting'\)\)/.test(bootBlockW116),
+    `W116: boot-state writes (${rootWritesW116} calls) stay on the startup root captured before any instance switch`);
+  check(/async function writeBootState\(cfg, state, rootDir\)/.test(healthTextW116)
+    && /const dir = rootDir \?\? cfg\.autoDir;/.test(healthTextW116)
+    && /readBootState\(cfg, bootRoot\)/.test(bootBlockW116)
+    && /function bootIsCurrent\(bs, now = Date\.now\(\)\)/.test(healthTextW116)
+    && /const BOOT_FRESH_MS = 90 \* 1000;/.test(healthTextW116),
+    'W116: read/write accept a pinned root and the freshness window is explicit (pid + 90s)');
+
+  await cleanup(rootW116);
+}
+
+console.log('== W122. boot health check no longer walks the whole store by default ==');
+{
+  const coreW122 = await import('../lib/core.mjs');
+  const healthW122 = await import('../lib/health.mjs');
+  const rootW122 = await mkdtemp(join(tmpdir(), 'dsh-undo-w122-'));
+  const homeW122 = join(rootW122, 'home');
+  const profileW122 = join(rootW122, 'profile');
+  await mkdir(homeW122, { recursive: true });
+  await mkdir(profileW122, { recursive: true });
+  await writeFile(join(homeW122, 'settings.yaml'), 'model: w122\n');
+  await writeFile(join(profileW122, 'cordis.patch.yml'), '# patch\n[]\n');
+  await writeFile(join(profileW122, 'package.json'), '{"v":1}\n');
+  const cfgBaseW122 = { profileName: 'web', homeDir: homeW122, profileDir: profileW122, pluginDirs: [] };
+
+  // 断言 1 + 2：默认 healthCheck 不遍历，freeBytes/usedPct 判据输入不变
+  const sharedW122 = join(rootW122, 'store');
+  const manualSharedW122 = join(sharedW122, 'manual');
+  const autoSharedW122 = join(sharedW122, 'auto');
+  const halfW122 = Buffer.alloc(512 * 1024, 0x61);
+  await mkdir(manualSharedW122, { recursive: true });
+  await mkdir(autoSharedW122, { recursive: true });
+  await writeFile(join(manualSharedW122, 'a.bin'), halfW122);
+  await writeFile(join(autoSharedW122, 'b.bin'), halfW122);
+  const cfgSharedW122 = coreW122.buildConfig({ ...cfgBaseW122, manualDir: manualSharedW122, autoDir: autoSharedW122 });
+  const plainW122 = await healthW122.healthCheck(cfgSharedW122);
+  check(plainW122.disk.storeBytes === null && plainW122.disk.sessionsBytes === null,
+    'W122: default healthCheck leaves storeBytes/sessionsBytes null (no full-store walk)');
+  check((plainW122.disk.freeBytes === null || typeof plainW122.disk.freeBytes === 'number')
+    && (plainW122.disk.usedPct === null || typeof plainW122.disk.usedPct === 'number'),
+    'W122: default freeBytes/usedPct keep the same shape (disk-tight/disk-low inputs unchanged)');
+
+  // 断言 3：同父目录只算一遍（1MB，不是 2MB）
+  const sizedSharedW122 = await healthW122.healthCheck(cfgSharedW122, { sizes: true });
+  check(sizedSharedW122.disk.storeBytes === 1024 * 1024,
+    `W122: manual+auto under one parent counts once (${sizedSharedW122.disk.storeBytes} bytes)`);
+
+  // 断言 4：分处两个父目录各 1MB → 2MB
+  const leftW122 = join(rootW122, 'left');
+  const rightW122 = join(rootW122, 'right');
+  await mkdir(join(leftW122, 'manual'), { recursive: true });
+  await mkdir(join(rightW122, 'auto'), { recursive: true });
+  await writeFile(join(leftW122, 'manual', 'a.bin'), Buffer.alloc(1024 * 1024, 0x62));
+  await writeFile(join(rightW122, 'auto', 'b.bin'), Buffer.alloc(1024 * 1024, 0x63));
+  const cfgSplitW122 = coreW122.buildConfig({ ...cfgBaseW122, manualDir: join(leftW122, 'manual'), autoDir: join(rightW122, 'auto') });
+  const sizedSplitW122 = await healthW122.healthCheck(cfgSplitW122, { sizes: true });
+  check(sizedSplitW122.disk.storeBytes === 2 * 1024 * 1024,
+    `W122: manual and auto in different parents sum to 2MB (${sizedSplitW122.disk.storeBytes} bytes)`);
+
+  await cleanup(rootW122);
+}
+
+console.log('== W123. startup health scan throttled by hour window ==');
+{
+  const healthW123 = await import('../lib/health.mjs');
+  const nowW123 = Date.now();
+  check(healthW123.shouldScanHealth(null, nowW123, 24) === true
+    && healthW123.shouldScanHealth('not-a-date', nowW123, 24) === true,
+    'W123: missing or unparsable prevTs scans (conservative)');
+  check(healthW123.shouldScanHealth(new Date(nowW123 - 3600 * 1000).toISOString(), nowW123, 24) === false
+    && healthW123.shouldScanHealth(new Date(nowW123 - 25 * 3600 * 1000).toISOString(), nowW123, 24) === true,
+    'W123: within the 24h window skips, past it scans');
+  check(healthW123.shouldScanHealth(new Date(nowW123 - 60 * 1000).toISOString(), nowW123, 0) === true
+    && healthW123.shouldScanHealth(new Date(nowW123 - 60 * 1000).toISOString(), nowW123, -5) === true,
+    'W123: hours 0 or negative always scans (default behavior unchanged)');
+}
+
+console.log('== W120. CI gate parity and Node 24 matrix ==');
+{
+  const ciW120 = await readFile(fileURLToPath(new URL('../.github/workflows/ci.yml', import.meta.url)), 'utf8');
+  const pkgW120 = JSON.parse(await readFile(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'));
+  check(ciW120.includes('node tools/check-client-exports.mjs')
+    && ciW120.includes('node tools/check-contrast.mjs')
+    && ciW120.includes('node tools/host-api-smoke.mjs'),
+    'W120: ci.yml runs the three gates that local npm test already had');
+  check(/node-version:\s*\[20,\s*22,\s*24\]/.test(ciW120)
+    && /os:\s*\[windows-latest,\s*ubuntu-latest,\s*macos-latest\]/.test(ciW120),
+    'W120: matrix covers Node 20/22/24 across all three platforms');
+  const testScriptW120 = String(pkgW120.scripts?.test ?? '');
+  const gateFilesW120 = ['check-client-exports.mjs', 'check-contrast.mjs', 'host-api-smoke.mjs'];
+  let filesOkW120 = true;
+  for (const f of gateFilesW120) {
+    if (!testScriptW120.includes('tools/' + f)) filesOkW120 = false;
+    try { await readFile(fileURLToPath(new URL('./' + f, import.meta.url))); } catch { filesOkW120 = false; }
+  }
+  check(filesOkW120, 'W120: npm test lists the same three gates and their scripts exist');
 }
 
 console.log(`\n== RESULT: ${pass} passed, ${fail} failed ==`);

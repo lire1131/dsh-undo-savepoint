@@ -243,6 +243,8 @@
   "settings.workspaceDirs": "跟踪工作区目录",
   "settings.workspaceDirs.hint": "逗号/分号分隔可多选;非空时覆盖默认工作目录(当前目录不再自动包含);留空=仅当前工作目录",
   "settings.bootHealth": "启动健康体检",
+  "settings.healthScanEveryHours": "启动体检间隔（小时）",
+  "settings.healthScanEveryHours.hint": "0 = 每次启动都体检；填 24 = 距上次体检不足 24 小时则跳过",
   "settings.upgradeGuard": "DSH 升级护航",
   "settings.autoSafeMode": "连续启动失败时自动进入安全模式（次数，0=关闭）",
   "settings.guardMode": "守卫发现启动受阻时",

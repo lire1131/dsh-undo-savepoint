@@ -6,7 +6,7 @@ on:
   pull_request:
 
 # 本项目 V0.4.0 起为三平台插件（core.mjs 纯逻辑 + 零依赖 ZIP + pnpm POSIX 分支 +
-# pickers 平台分发），CI 必须在 windows/ubuntu/macos 三平台 × node [20, 22] 上跑，
+# pickers 平台分发），CI 必须在 windows/ubuntu/macos 三平台 × node [20, 22, 24] 上跑，
 # 与真实部署环境一致（macOS 无本机硬件，以 CI 补盲区）。
 jobs:
   test:
@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -28,7 +28,14 @@ jobs:
       - name: Install peer dependency for tests
         run: npm install --no-save @deepseek-ai/dsh-tools
       - name: Smoke tests
-        run: node tools/smoke-test.mjs
+        run: node --max-old-space-size=4096 tools/smoke-test.mjs
+      # W120：npm test 里已有的三道门禁补进 CI，避免只在本地绿而无人守卫。
+      - name: Client bundle export contract
+        run: node tools/check-client-exports.mjs
+      - name: Contrast gate (light/dark)
+        run: node tools/check-contrast.mjs
+      - name: Host REST contract smoke
+        run: node tools/host-api-smoke.mjs
       - name: Route contract parity (issue #18 regression)
         run: node tools/check-routes.mjs
       - name: Standalone undo-server smoke (issues #18 #19, PR #21)
