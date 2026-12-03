@@ -243,6 +243,8 @@
   "settings.workspaceDirs": "Tracked workspace dirs",
   "settings.workspaceDirs.hint": "Comma/semicolon separated (multi-select); when non-empty it REPLACES the default current-dir scope; leave empty = current dir only",
   "settings.bootHealth": "Startup health check",
+  "settings.healthScanEveryHours": "Startup health check interval (hours)",
+  "settings.healthScanEveryHours.hint": "0 = check on every startup; 24 = skip when the last check was less than 24h ago",
   "settings.upgradeGuard": "DSH upgrade guard",
   "settings.autoSafeMode": "Auto safe mode after N failed boots (0 = off)",
   "settings.guardMode": "When the guard finds boot blockers",

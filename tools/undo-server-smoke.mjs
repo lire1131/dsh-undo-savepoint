@@ -321,7 +321,8 @@ try {
     '局外 B：upsert 越界端口给 400 bad-port；纯数字字符串端口按整数落盘（"3082"→3082）');
 
   // list：每条带 profileMatch（true/false/null 三态），countByProfile 三项和=总数
-  const snapE = await Epost('snapshot', { reason: 'b-fixture' });
+  // snapshot 在 Windows CI 上复制整批 profile 文件可能超过默认 4 秒，单独放宽到 20 秒。
+  const snapE = await Epost('snapshot', { reason: 'b-fixture' }, 20000);
   const listE = await Eget('list?profile=desktop');
   const snapsE = listE.body?.snapshots ?? [];
   const cbpE = listE.body?.countByProfile ?? {};

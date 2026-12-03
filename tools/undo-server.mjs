@@ -354,6 +354,10 @@ function readJson(req) {
     req.on('error', () => resolve({}));
   });
 }
+// W118：双端契约——局外与宿主同形，都接受两种键名（id/snapshot_id、syncDeps/sync_deps）。
+// 旧版局外发 snapshot_id / sync_deps，宿主代理原样转发后宿主读不到 id，恢复空转。
+const pickId = (b) => (typeof b?.id === 'string' && b.id) || (typeof b?.snapshot_id === 'string' && b.snapshot_id) || '';
+const pickSync = (b) => b?.syncDeps === true || b?.sync_deps === true;
 async function serveStatic(req, res, url) {
   let rel = decodeURIComponent(url.pathname.replace(/^\/+/, '') || 'index.html');
   if (rel.includes('..')) { res.writeHead(403); res.end('forbidden'); return; }
@@ -489,6 +493,8 @@ const server = createServer(async (req, res) => {
         }
         // v0.5.0：启动体检开关（局外设置面板的复选框同样要能落盘）
         if (typeof body.bootHealthEnabled === 'boolean') cfg.bootHealthEnabled = body.bootHealthEnabled;
+        // W123：启动体检节流窗口（小时；负数按 0 处理；与局内同形）
+        if (Number.isFinite(body.healthScanEveryHours)) cfg.healthScanEveryHours = Math.max(0, Math.round(body.healthScanEveryHours));
         // v0.5.0 F3：DSH 升级护航开关（局外设置面板的复选框同样要能落盘）
         if (typeof body.upgradeGuardEnabled === 'boolean') cfg.upgradeGuardEnabled = body.upgradeGuardEnabled;
         // v0.5.0 F3：崩溃自愈阈值（0 = 关闭）
@@ -521,7 +527,8 @@ const server = createServer(async (req, res) => {
         const body = await readJson(req);
         const reason = typeof body?.reason === 'string' && body.reason !== '' ? body.reason : 'manual';
         const snap = await createSnapshot(cfg, 'manual', reason);
-        return send(res, 200, { ok: true, id: snap.id, files: snap.files.length, reason });
+        // W118：两端同形——面板按 snapshot.id 取，顶层 id/files 兼容旧调用方。
+        return send(res, 200, { ok: true, snapshot: snap, id: snap.id, files: snap.files.length, reason });
       }
       // W61：实例列表与切换。列表带出每个实例的 name/home/profile 与当前生效项；
       // 切换时若有进行中的撤销/恢复/导出/导入，等它们结束再换（排队不拒绝）。
@@ -607,11 +614,17 @@ const server = createServer(async (req, res) => {
         }
         return send(res, 200, { ok: true, switched: true, name: cfg.instanceName, source: cfg.instanceSource, effective: effectivePayload(server.address()?.port ?? null), home: cfg.homeDir ?? null, profile: cfg.profileName ?? null, storeRoot: dirname(cfg.manualDir), settingsFile: cfg.settingsFile, queued: false });
       }
-      if (method === 'POST' && path === '/api/undo/undo') { return send(res, 200, restorePayload(await withOpLock(() => restore(cfg, 'undo')))); }
-      if (method === 'POST' && path === '/api/undo/redo') { return send(res, 200, restorePayload(await withOpLock(() => restore(cfg, 'redo')))); }
+      if (method === 'POST' && path === '/api/undo/undo') {
+        const body = await readJson(req);
+        return send(res, 200, restorePayload(await withOpLock(() => restore(cfg, 'undo', undefined, { syncDeps: pickSync(body) }))));
+      }
+      if (method === 'POST' && path === '/api/undo/redo') {
+        const body = await readJson(req);
+        return send(res, 200, restorePayload(await withOpLock(() => restore(cfg, 'redo', undefined, { syncDeps: pickSync(body) }))));
+      }
       if (method === 'POST' && path === '/api/undo/restore') {
         const body = await readJson(req);
-        const r = await withOpLock(() => restore(cfg, 'id', body?.snapshot_id, { syncDeps: body?.sync_deps === true }));
+        const r = await withOpLock(() => restore(cfg, 'id', pickId(body), { syncDeps: pickSync(body) }));
         return send(res, r.ok ? 200 : 400, restorePayload(r));
       }
       if (method === 'POST' && path === '/api/undo/remove') {
@@ -625,7 +638,9 @@ const server = createServer(async (req, res) => {
       }
       if (method === 'POST' && path === '/api/undo/prune') {
         const list = await listSnapshots(cfg);
-        return send(res, 200, { ok: true, pruned: await pruneAuto(cfg, list) });
+        const pruned = await pruneAuto(cfg, list);
+        // W118：两端同形——顶层平铺计数，另留 pruned 对象一个版本兼容旧面板。
+        return send(res, 200, { ok: true, ...pruned, pruned });
       }
       if (method === 'POST' && path === '/api/undo/export') {
         const body = await readJson(req);
