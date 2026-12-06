@@ -49,7 +49,7 @@ const BOTH = [
   'POST /api/undo/scan',
 ];
 /** 仅局内（DSH 宿主 REST 面）实现 */
-const HOST_ONLY = ['GET /api/undo/tree', 'POST /api/undo/instances/proxy'];
+const HOST_ONLY = ['POST /api/undo/instances/proxy'];
 /** 仅局外 undo-server 实现 */
 const STANDALONE_ONLY = ['GET /api/undo/doctor', 'POST /api/undo/doctor/fix', 'GET /api/undo/locale'];
 

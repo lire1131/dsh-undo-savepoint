@@ -355,7 +355,7 @@ out = await run7('undo_recent', {});
 console.log('   ', out.split('\n').slice(0, 2).join(' | '));
 check(out.includes(targetId), 'undo_recent shows the restored snapshot id');
 check(out.includes('profile-package.json'), 'undo_recent lists the rolled-back file');
-out = await run7('undo_recent', { limit: '0' });
+out = await run7('undo_recent', { limit: 0 });
 check(out.includes(targetId), 'limit 0 is clamped to 1 (still shows the newest entry)');
 await rm(root7, { recursive: true, force: true });
 
@@ -6359,5 +6359,362 @@ console.log('== W120. CI gate parity and Node 24 matrix ==');
   check(filesOkW120, 'W120: npm test lists the same three gates and their scripts exist');
 }
 
+console.log('== W111. crash records: append, trim, redact, doctor appendix ==');
+{
+  const healthW111 = await import('../lib/health.mjs');
+  const coreW111 = await import('../lib/core.mjs');
+  const indexW111 = await import('../lib/index.js');
+  const REQUIRED_W111 = ['ts', 'streak', 'crashReason', 'logTail', 'lastGoodAt', 'lastSnapshotId', 'autoSafeMode', 'pluginVersion', 'dshVersion', 'lastBootMs', 'startedAt', 'pid'];
+
+  const mkHomeW111 = async (tag) => {
+    const rootW = await mkdtemp(join(tmpdir(), `dsh-undo-w111-${tag}-`));
+    const homeW = join(rootW, 'home');
+    const profileW = join(rootW, 'profile');
+    const snapsW = join(rootW, 'snaps');
+    await mkdir(join(snapsW, 'auto'), { recursive: true });
+    await mkdir(homeW, { recursive: true });
+    await mkdir(profileW, { recursive: true });
+    await writeFile(join(homeW, 'settings.yaml'), 'model: w111\n');
+    await writeFile(join(profileW, 'cordis.patch.yml'), '# patch\n[]\n');
+    await writeFile(join(profileW, 'package.json'), '{"v":1}\n');
+    return { rootW, homeW, profileW, snapsW };
+  };
+  const mountW111 = (fx) => {
+    const toolsW = new Map();
+    const ctxW = {
+      tools: { register: (t) => { toolsW.set(t.name, t); return () => { }; } },
+      systemPrompt: { section: () => () => { } }, get: () => undefined,
+      effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
+    };
+    indexW111.apply(ctxW, {
+      manualDir: join(fx.snapsW, 'manual'), autoDir: join(fx.snapsW, 'auto'),
+      homeDir: fx.homeW, profileDir: fx.profileW, watch: false, pluginDirs: [],
+      autoSafeModeAfterFails: 0,
+    });
+    return toolsW;
+  };
+  const crashLinesW111 = async (fx) => {
+    try {
+      return (await readFile(join(fx.snapsW, 'auto', 'crash-log.jsonl'), 'utf8')).split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    } catch { return []; }
+  };
+
+  // 断言 1：上一次启动没写完时写一条记录，字段齐全；本机没有日志文件，logTail 为 null、分类为 unknown。
+  const fx1W111 = await mkHomeW111('crash');
+  await writeFile(join(fx1W111.snapsW, 'auto', 'boot-state.json'), JSON.stringify({
+    startedAt: new Date(Date.now() - 60000).toISOString(), pid: 424242, ok: false, okAt: null,
+    lastGoodAt: null, crashReason: null, bootFailStreak: 0,
+  }));
+  const tools1W111 = mountW111(fx1W111);
+  await waitUntil(async () => (await crashLinesW111(fx1W111)).length > 0, 8000);
+  const rec1W111 = (await crashLinesW111(fx1W111))[0] ?? null;
+  check(rec1W111 !== null
+    && REQUIRED_W111.every((k) => Object.prototype.hasOwnProperty.call(rec1W111, k))
+    && rec1W111.logTail === null && rec1W111.crashReason === 'unknown',
+    'W111: a crashed boot appends one record with all 12 fields, logTail null without a log file');
+
+  // 断言 2：正常启动不清空历史，条数不变。
+  const fx2W111 = await mkHomeW111('clean');
+  await writeFile(join(fx2W111.snapsW, 'auto', 'crash-log.jsonl'), JSON.stringify({ ts: 'pre-existing', streak: 1 }) + '\n');
+  mountW111(fx2W111);
+  await waitUntil(async () => {
+    try { return JSON.parse(await readFile(join(fx2W111.snapsW, 'auto', 'boot-state.json'), 'utf8')).pid === process.pid; } catch { return false; }
+  }, 8000);
+  const cleanLinesW111 = await crashLinesW111(fx2W111);
+  check(cleanLinesW111.length === 1 && cleanLinesW111[0].ts === 'pre-existing',
+    'W111: a clean boot keeps the crash history untouched');
+
+  // 断言 3：超过 crashLogKeep 条时裁最旧。
+  const trimW111 = { autoDir: join(fx1W111.rootW, 'trim'), crashLogKeep: 2 };
+  for (let i = 0; i < 4; i++) await healthW111.appendCrashRecord(trimW111, { ts: `t${i}`, streak: i });
+  const trimLinesW111 = (await readFile(join(trimW111.autoDir, 'crash-log.jsonl'), 'utf8')).split(/\r?\n/).filter(Boolean);
+  check(trimLinesW111.length === 2 && JSON.parse(trimLinesW111[1]).streak === 3,
+    'W111: crashLogKeep trims the oldest and keeps the newest');
+
+  // 断言 4：crashLogKeep 为 0 时不裁剪。
+  const keep0W111 = { autoDir: join(fx1W111.rootW, 'keep0'), crashLogKeep: 0 };
+  for (let i = 0; i < 4; i++) await healthW111.appendCrashRecord(keep0W111, { ts: `k${i}` });
+  check((await readFile(join(keep0W111.autoDir, 'crash-log.jsonl'), 'utf8')).split(/\r?\n/).filter(Boolean).length === 4,
+    'W111: crashLogKeep 0 keeps every record');
+
+  // 断言 5：日志尾里的凭据形态在入库前被替换。
+  const redactW111 = { autoDir: join(fx1W111.rootW, 'redact'), crashLogKeep: 200 };
+  await healthW111.appendCrashRecord(redactW111, {
+    logTail: 'boom api_key=sk-abcdefghijklmnopqrstuvwxyz Authorization: Bearer abcdefgh12345678',
+  });
+  const redactedW111 = JSON.parse((await readFile(join(redactW111.autoDir, 'crash-log.jsonl'), 'utf8')).trim());
+  check(!/sk-abcdefghijklmnopqrstuvwxyz/.test(redactedW111.logTail) && !/abcdefgh12345678/.test(redactedW111.logTail)
+    && /\*\*\*REDACTED\*\*\*/.test(redactedW111.logTail),
+    'W111: secrets in the log tail are masked before the record is written');
+
+  // 断言 6：status 带 crashLog，面板与词典都有入口（源码级）。
+  const indexTextW111 = await readFile(fileURLToPath(new URL('../lib/index.js', import.meta.url)), 'utf8');
+  const clientTextW111 = await readFile(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8');
+  const zhW111 = JSON.parse(await readFile(fileURLToPath(new URL('../lib/i18n/zh.json', import.meta.url)), 'utf8'));
+  const enW111 = JSON.parse(await readFile(fileURLToPath(new URL('../lib/i18n/en.json', import.meta.url)), 'utf8'));
+  check(/crashLog:\s*await readCrashLog\(cfg, 20\)/.test(indexTextW111)
+    && clientTextW111.includes('crash.history')
+    && clientTextW111.includes('crash.summary') && clientTextW111.includes('crash.noLog')
+    && indexTextW111.includes("t('crash.summary'")
+    && clientTextW111.includes('const jumpToSnapshot = (id) => {')
+    && clientTextW111.includes('"data-undo-row": s.id')
+    && clientTextW111.includes('onClick: c.lastSnapshotId ? () => jumpToSnapshot(c.lastSnapshotId) : undefined')
+    && zhW111['settings.crashLogKeep'] !== undefined && enW111['settings.crashLogKeep'] !== undefined,
+    'W111: status exposes crashLog, the panel lists a summary and can jump to the snapshot');
+
+  // 断言 7：doctor 输出末尾附最近一条崩溃记录。
+  const docW111 = await tools1W111.get('undo_doctor').execute({ include_fix_hints: false }, {});
+  check(typeof docW111 === 'string' && docW111.includes('Last crash:') && docW111.includes('unknown')
+    && docW111.includes('no log available'),
+    'W111: undo_doctor appends the most recent crash record with its summary line');
+
+  // 断言 8：回退记录带崩溃分类与连续失败次数。
+  const rbDirW111 = join(fx1W111.rootW, 'rb');
+  await mkdir(rbDirW111, { recursive: true });
+  await coreW111.appendRollbackLog({ settingsFile: join(rbDirW111, 'settings.json'), bootAlert: { crashReason: 'patch-tree', streak: 3 } }, { mode: 'undo', targetId: 'x' });
+  const rbLineW111 = JSON.parse((await readFile(join(rbDirW111, 'rollback-log.jsonl'), 'utf8')).trim());
+  check(rbLineW111.crashReason === 'patch-tree' && rbLineW111.bootFailStreak === 3,
+    'W111: rollback log entries carry the crash reason and failed-boot streak');
+
+  // 断言 9：关闭自动安全模式时记录照写。
+  check(rec1W111 !== null && rec1W111.autoSafeMode === false && rec1W111.streak >= 1,
+    'W111: the record is still written when auto safe mode is disabled');
+
+  await cleanup(fx1W111.rootW);
+  await cleanup(fx2W111.rootW);
+}
+
+console.log('== W112. verified snapshot markers: state hash, marking, lastGood preference ==');
+{
+  const snapshotW112 = await import('../lib/snapshot.mjs');
+  const healthW112 = await import('../lib/health.mjs');
+  const indexSrcW112 = await readFile(fileURLToPath(new URL('../lib/index.js', import.meta.url)), 'utf8');
+  const clientSrcW112 = await readFile(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8');
+
+  // 夹具：home/profile/两个快照库，profile 里放一个本地文件插件（进 stateHash 的 profile 代码面）。
+  const mkFxW112 = async (tag) => {
+    const rootW = await mkdtemp(join(tmpdir(), `dsh-undo-w112-${tag}-`));
+    const homeW = join(rootW, 'home');
+    const profileW = join(rootW, 'profile');
+    const manualW = join(rootW, 'snaps', 'manual');
+    const autoW = join(rootW, 'snaps', 'auto');
+    for (const d of [homeW, profileW, manualW, autoW]) await mkdir(d, { recursive: true });
+    await writeFile(join(homeW, 'settings.yaml'), 'model: w112\n');
+    await writeFile(join(profileW, 'cordis.patch.yml'), "# patch\r\n- name: './lib/plug.js'\r\n  enabled: true\r\n");
+    await writeFile(join(profileW, 'package.json'), '{"name":"w112"}\n');
+    await mkdir(join(profileW, 'lib'), { recursive: true });
+    await writeFile(join(profileW, 'lib', 'plug.js'), 'export const v = 1;\r\n');
+    const cfgW = { homeDir: homeW, profileDir: profileW, manualDir: manualW, autoDir: autoW, profileName: 'web', sensitiveMode: 'redact', keepAuto: 5, keepPre: 2, autoCleanup: false };
+    return { rootW, homeW, profileW, manualW, autoW, cfg: cfgW };
+  };
+  const findW112 = async (cfgW, id) => (await snapshotW112.listSnapshots(cfgW)).find((s) => s.id === id) ?? null;
+
+  // 断言 1：造快照时落 hash 与 stateHash；现算指纹与清单里的一致。
+  const fx1W112 = await mkFxW112('match');
+  const snap1W112 = await snapshotW112.createSnapshot(fx1W112.cfg, 'manual', 'w112-match');
+  const curHashW112 = await snapshotW112.configStateHash(fx1W112.cfg);
+  check(snap1W112.stateHash === curHashW112
+    && (snap1W112.files ?? []).length > 0
+    && (snap1W112.files ?? []).every((f) => typeof f.hash === 'string' && f.hash.length === 40)
+    && clientSrcW112.includes('setDiff({ id: s.id, verifiedAt: s.verifiedAt ?? null, items: r.diff || []')
+    && clientSrcW112.includes('snap.verifiedOn'),
+    'W112: manifest carries per-file and state hashes, and the detail view keeps verifiedAt');
+
+  // 断言 2：状态没变时打标命中这份；改配置后再启动，只标新状态那份，旧快照的原标记不被改写。
+  const mark1W112 = await snapshotW112.verifySnapshotState(fx1W112.cfg);
+  await writeFile(join(fx1W112.homeW, 'settings.yaml'), 'model: w112-changed\n');
+  const snap2W112 = await snapshotW112.createSnapshot(fx1W112.cfg, 'manual', 'w112-changed');
+  const mark2W112 = await snapshotW112.verifySnapshotState(fx1W112.cfg);
+  const after2W112 = await findW112(fx1W112.cfg, snap1W112.id);
+  check(mark1W112 !== null && mark1W112.id === snap1W112.id
+    && mark2W112 !== null && mark2W112.id === snap2W112.id
+    && after2W112.verifiedAt === mark1W112.verifiedAt,
+    'W112: only the snapshot matching the new state is marked, the earlier mark is left untouched');
+
+  // 断言 3：崩溃启动（不写 ok=true）不打标；打标点必须排在 ok:true 写入之后、体检闸门之外。
+  const fx3W112 = await mkFxW112('crash');
+  const snap3W112 = await snapshotW112.createSnapshot(fx3W112.cfg, 'manual', 'w112-crashed');
+  const pre3W112 = await snapshotW112.verifySnapshotState(fx3W112.cfg);
+  const snap4W112 = await snapshotW112.createSnapshot(fx3W112.cfg, 'manual', 'w112-after-mark');
+  await writeFile(join(fx3W112.autoW, 'boot-state.json'), JSON.stringify({
+    startedAt: new Date(Date.now() - 60000).toISOString(), pid: 424242, ok: false, okAt: null,
+    lastGoodAt: null, crashReason: null, bootFailStreak: 0,
+  }));
+  const tools3W112 = new Map();
+  const index3W112 = await import('../lib/index.js');
+  index3W112.apply({
+    tools: { register: (t) => { tools3W112.set(t.name, t); return () => { }; } },
+    systemPrompt: { section: () => () => { } }, get: () => undefined,
+    effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
+  }, {
+    manualDir: fx3W112.manualW, autoDir: fx3W112.autoW, homeDir: fx3W112.homeW, profileDir: fx3W112.profileW,
+    watch: false, pluginDirs: [], autoSafeModeAfterFails: 0,
+  });
+  await waitUntil(async () => {
+    try { return JSON.parse(await readFile(join(fx3W112.autoW, 'boot-state.json'), 'utf8')).pid === process.pid; } catch { return false; }
+  }, 8000);
+  const bootIdxW112 = indexSrcW112.indexOf('ok: true, okAt: new Date().toISOString(), lastGoodAt: new Date().toISOString(), crashReason: null }, bootRoot);');
+  const verifyIdxW112 = indexSrcW112.indexOf('await verifySnapshotState(cfg);');
+  const gateIdxW112 = indexSrcW112.indexOf('if (cfg.bootHealthEnabled !== false && shouldScanHealth(');
+  check(pre3W112 !== null && pre3W112.id === snap3W112.id
+    && (await findW112(fx3W112.cfg, snap4W112.id))?.verifiedAt === undefined
+    && (await findW112(fx3W112.cfg, snap3W112.id))?.verifiedAt === pre3W112.verifiedAt
+    && bootIdxW112 > 0 && verifyIdxW112 > bootIdxW112 && gateIdxW112 > verifyIdxW112,
+    'W112: a crashed boot marks nothing, and the marking call sits after ok:true and outside the health gate');
+
+  // 断言 4：undo_list 行末出现 [verified]。
+  const list3W112 = await tools3W112.get('undo_list').execute({}, {});
+  check(typeof list3W112 === 'string' && list3W112.includes(snap3W112.id) && list3W112.includes('[verified]'),
+    'W112: undo_list marks the verified snapshot row with [verified]');
+
+  // 断言 5：最新一份没打标、较旧一份已打标时，lastGoodSnapshot 优先指向已验证那份；返回值是副本。
+  const verifiedSnapW112 = await findW112(fx1W112.cfg, snap2W112.id);
+  const syntheticListW112 = [
+    { id: 'w112-newer-unverified', time: new Date(Date.now() + 60000).toISOString(), kind: 'auto', reason: 'newer but unverified' },
+    verifiedSnapW112,
+  ];
+  const lgVerifiedW112 = await healthW112.lastGoodSnapshot({ bootAlert: null }, syntheticListW112);
+  check(lgVerifiedW112 !== null && lgVerifiedW112.id === snap2W112.id && lgVerifiedW112.verified === true
+    && verifiedSnapW112?.verified === undefined,
+    'W112: lastGoodSnapshot prefers a verified snapshot over a newer unverified one and returns a copy');
+
+  // 断言 6：没有已验证快照时按时间回落，verified 为 false。
+  const fx6W112 = await mkFxW112('fallback');
+  const snap6W112 = await snapshotW112.createSnapshot(fx6W112.cfg, 'auto', 'w112-unverified');
+  const lgTimeW112 = await healthW112.lastGoodSnapshot({ bootAlert: { lastGoodAt: new Date(Date.now() + 60000).toISOString() } }, [snap6W112]);
+  check(lgTimeW112 !== null && lgTimeW112.id === snap6W112.id && lgTimeW112.verified === false,
+    'W112: without any verified snapshot lastGoodSnapshot falls back to time and reports verified false');
+
+  // 断言 7：手动快照同样可被打标（kind 仍是 manual，不改类型）。
+  check((await findW112(fx1W112.cfg, snap1W112.id))?.kind === 'manual' && mark1W112 !== null,
+    'W112: a manual snapshot is eligible for marking and keeps its kind');
+
+  // 断言 8：旧清单没有 hash 与 stateHash，读取不报错、视为不可验证，lastGoodSnapshot 走时间回落。
+  const legacyDirW112 = join(fx1W112.manualW, '20260101-000000-legacy');
+  await mkdir(legacyDirW112, { recursive: true });
+  await writeFile(join(legacyDirW112, 'manifest.json'), JSON.stringify({
+    id: '20260101-000000-legacy', time: '2026-01-01T00:00:00.000Z', kind: 'manual', reason: 'legacy-format',
+    files: [{ name: 'settings.yaml', size: 12 }], plugins: [], profileFiles: [], profile: 'web',
+  }));
+  const legacyListW112 = await snapshotW112.listSnapshots(fx1W112.cfg);
+  const legacySnapW112 = legacyListW112.find((s) => s.id === '20260101-000000-legacy') ?? null;
+  const lgLegacyW112 = await healthW112.lastGoodSnapshot({ bootAlert: { lastGoodAt: '2026-01-02T00:00:00.000Z' } }, [legacySnapW112 ?? null].filter(Boolean));
+  check(legacySnapW112 !== null && legacySnapW112.stateHash === undefined
+    && (legacySnapW112.files ?? []).every((f) => f.hash === undefined)
+    && lgLegacyW112 !== null && lgLegacyW112.verified === false,
+    'W112: a legacy manifest without hash or state hash reads fine and is treated as unverified');
+
+  await cleanup(fx1W112.rootW);
+  await cleanup(fx3W112.rootW);
+  await cleanup(fx6W112.rootW);
+}
+console.log('== W121. six small fixes: backups, dry-run, limit type, bubble i18n, dead var, tree route ==');
+{
+  const coreW121 = await import('../lib/core.mjs');
+  const mkFxW121 = async (tag) => {
+    const rootW = await mkdtemp(join(tmpdir(), `dsh-undo-w121-${tag}-`));
+    const homeW = join(rootW, 'home');
+    const profW = join(homeW, 'profiles', 'web');
+    const autoW = join(homeW, 'undo-snapshots', 'auto');
+    const manW = join(homeW, 'undo-snapshots', 'manual');
+    for (const d of [profW, autoW, manW]) await mkdir(d, { recursive: true });
+    await writeFile(join(homeW, 'settings.yaml'), 'model: w121\n');
+    const cfgW = coreW121.buildConfig({
+      profileName: 'web', homeDir: homeW, profileDir: profW, manualDir: manW, autoDir: autoW, pluginDirs: [],
+    });
+    return { rootW, homeW, profW, autoW, manW, cfg: cfgW };
+  };
+  const existsW121 = async (p) => { try { await readFile(p); return true; } catch { return false; } };
+
+  // 断言 1：manifest BOM 分支连跑两次，第一次留下的原件备份不被第二次覆盖。
+  const fx1W121 = await mkFxW121('bom');
+  const manifestW121 = join(fx1W121.profW, 'package.json');
+  const bomW121 = Buffer.from([0xef, 0xbb, 0xbf]);
+  await writeFile(manifestW121, Buffer.concat([bomW121, Buffer.from('{ "name": "w121", "marker": "run0" }\n', 'utf8')]));
+  await coreW121.runDoctorFix(fx1W121.cfg);
+  const bak1W121 = await readFile(`${manifestW121}.dsh-undo-bak`);
+  await writeFile(manifestW121, Buffer.concat([bomW121, Buffer.from('{ "name": "w121", "marker": "run1" }\n', 'utf8')]));
+  await coreW121.runDoctorFix(fx1W121.cfg);
+  const bak2W121 = await readFile(`${manifestW121}.dsh-undo-bak`);
+  check(bak1W121.equals(bak2W121) && bak2W121.toString('utf8').includes('run0'),
+    'W121: the first BOM backup survives a second repair run');
+
+  // 断言 2：loader-id 分支同法，cordis.patch.yml 的原件备份不被覆盖。
+  const fx2W121 = await mkFxW121('loader');
+  const patchW121 = join(fx2W121.profW, 'cordis.patch.yml');
+  await writeFile(patchW121, ['- insert:', '    - id: w121-dup', '      name: one-a', '    - id: w121-dup', '      name: two-a', ''].join('\n'));
+  await coreW121.runDoctorFix(fx2W121.cfg);
+  const patchBak1W121 = await readFile(`${patchW121}.dsh-undo-bak`, 'utf8');
+  await writeFile(patchW121, ['- insert:', '    - id: w121-dup', '      name: one-b', '    - id: w121-dup', '      name: two-b', ''].join('\n'));
+  await coreW121.runDoctorFix(fx2W121.cfg);
+  const patchBak2W121 = await readFile(`${patchW121}.dsh-undo-bak`, 'utf8');
+  check(patchBak1W121 === patchBak2W121 && patchBak2W121.includes('one-a'),
+    'W121: the first loader-id backup survives a second repair run');
+
+  // 断言 3：undo_compact 干跑只统计不删盘，真跑才删。
+  const fx3W121 = await mkFxW121('compact');
+  const blobDirW121 = join(dirname(fx3W121.autoW), 'blobs');
+  await mkdir(blobDirW121, { recursive: true });
+  const orphanW121 = join(blobDirW121, 'a'.repeat(40));
+  await writeFile(orphanW121, 'orphan-content');
+  const dryW121 = await coreW121.undoCompact(fx3W121.cfg, { dryRun: true });
+  const afterDryW121 = await existsW121(orphanW121);
+  const realW121 = await coreW121.undoCompact(fx3W121.cfg);
+  check(dryW121.ok === true && dryW121.dryRun === true && dryW121.removed === 1 && dryW121.freed > 0
+    && afterDryW121 === true && realW121.dryRun === false && realW121.removed === 1
+    && (await existsW121(orphanW121)) === false,
+    'W121: undo_compact dry run reports without deleting, the real run deletes');
+
+  // 断言 4：limit 声明改为数字后，数值输入按 1 至 20 归一；字符串容错留在解析行（框架校验层先挡）。
+  // 注意：主实例的 settingsFile 是 import 时按 env 求值的模块常量，而中途有测试块改过
+  // DSH_UNDO_SETTINGS 且没还原，所以这里必须按顶层夹具根推路径，不能读当时的 env。
+  const recentToolW121 = tools.get('undo_recent');
+  const idxSrcW121 = await readFile(fileURLToPath(new URL('../lib/index.js', import.meta.url)), 'utf8');
+  const rbDirW121 = join(root, 'undo');
+  const rbPathW121 = join(rbDirW121, 'rollback-log.jsonl');
+  let rbBackupW121 = null;
+  try { rbBackupW121 = await readFile(rbPathW121, 'utf8'); } catch { rbBackupW121 = null; }
+  await mkdir(rbDirW121, { recursive: true });
+  await writeFile(rbPathW121, Array.from({ length: 10 }, (_, i) => JSON.stringify({ ts: `t${i}`, mode: 'undo', targetId: `id${i}` })).join('\n') + '\n');
+  const rowCountW121 = (s) => (typeof s === 'string' ? s.split('\n').length - 1 : -1);
+  const out1W121 = rowCountW121(await recentToolW121.execute({ limit: 1 }, {}));
+  const out3W121 = rowCountW121(await recentToolW121.execute({ limit: 3 }, {}));
+  const out50W121 = rowCountW121(await recentToolW121.execute({ limit: 50 }, {}));
+  const out0W121 = rowCountW121(await recentToolW121.execute({ limit: 0 }, {}));
+  if (rbBackupW121 === null) { try { await rm(rbPathW121, { force: true }); } catch { /* noop */ } } else await writeFile(rbPathW121, rbBackupW121);
+  check(recentToolW121 !== undefined
+    && idxSrcW121.includes("limit: { type: 'number', description: 'How many entries to show")
+    && out1W121 === 1 && out3W121 === 3 && out50W121 === 10 && out0W121 === 5
+    && idxSrcW121.includes('parseInt(String(args?.limit ?? 5), 10)'),
+    'W121: undo_recent declares a number, clamps 1 / 3 / 50 / 0 to 1..20 and keeps the string-tolerant parse');
+
+  // 断言 5：publishResult 函数体内不再直接拼中文，走翻译函数（只判该函数体）。
+  const cliSrcW121 = await readFile(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8');
+  const pbStartW121 = cliSrcW121.indexOf('function publishResult(r, label) {');
+  const pbEndW121 = cliSrcW121.indexOf('\r\n\t\t}', pbStartW121);
+  const pbBodyW121 = (pbStartW121 >= 0 && pbEndW121 > pbStartW121) ? cliSrcW121.slice(pbStartW121, pbEndW121) : '';
+  check(pbBodyW121.length > 0 && !/[\u4e00-\u9fff]/.test(pbBodyW121)
+    && pbBodyW121.includes('moduleT("ok.undo"') && pbBodyW121.includes('moduleT("err"'),
+    'W121: publishResult has no hard-coded Chinese left and goes through the translation function');
+
+  // 断言 6：importSnapshots 里不再有未使用的 dirs 声明，模块导入照常。
+  const coreSrcW121 = await readFile(fileURLToPath(new URL('../lib/core.mjs', import.meta.url)), 'utf8');
+  const impStartW121 = coreSrcW121.indexOf('async function importSnapshots(');
+  const impEndW121 = coreSrcW121.indexOf('\r\n}\r\n', impStartW121);
+  const impBodyW121 = (impStartW121 >= 0 && impEndW121 > impStartW121) ? coreSrcW121.slice(impStartW121, impEndW121) : '';
+  check(impBodyW121.length > 0 && impBodyW121.includes('snapDirs') && !impBodyW121.includes('const dirs =')
+    && typeof coreW121.importSnapshots === 'function',
+    'W121: the unused dirs declaration is gone from importSnapshots and the module still imports');
+
+  // 断言 7：tree 路由与 diffTree 全仓零引用，路由清单已同步。
+  const routesSrcW121 = await readFile(fileURLToPath(new URL('../tools/check-routes.mjs', import.meta.url)), 'utf8');
+  check(!idxSrcW121.includes('/api/undo/tree') && !coreSrcW121.includes('diffTree')
+    && !routesSrcW121.includes('/api/undo/tree'),
+    'W121: the tree route and diffTree are gone from the whole repo');
+
+  await cleanup(fx1W121.rootW);
+  await cleanup(fx2W121.rootW);
+  await cleanup(fx3W121.rootW);
+}
 console.log(`\n== RESULT: ${pass} passed, ${fail} failed ==`);
 process.exit(fail > 0 ? 1 : 0);

@@ -88,7 +88,7 @@
       setWorkspaceDirs: '跟踪工作区目录（逗号/分号分隔，空=仅当前目录）',
       setDesktop: '创建桌面快捷方式', setDesktopInfo: '桌面目录',
       setSchedule: '定时快照', setScheduleEnabled: '启用定时快照', setScheduleMs: '间隔（分钟，≥1）',
-      setBootHealth: '启动健康体检', setHealthScanHours: '启动体检间隔（小时）', setHealthScanHoursHint: '0 = 每次启动都体检；24 = 距上次不足 24 小时则跳过', setUpgradeGuard: 'DSH 升级护航',
+      setBootHealth: '启动健康体检', setHealthScanHours: '启动体检间隔（小时）', setHealthScanHoursHint: '0 = 每次启动都体检；24 = 距上次不足 24 小时则跳过', setCrashLogKeep: '崩溃记录条数上限', setCrashLogKeepHint: '0 = 不限；默认 200，超出时裁掉最旧的记录', snapVerified: '已验证', snapUnverified: '未验证', snapVerifiedOn: '该状态曾在 {at} 成功启动', setUpgradeGuard: 'DSH 升级护航',
       setGuardMode: '守卫发现启动受阻时', setGuardAsk: '询问（10 秒默认进入安全模式）',
       setGuardOn: '自动进入安全模式', setGuardOff: '只提醒不处理',
       setGuardShortcut: '创建「DSH 安全启动」桌面快捷方式',
@@ -185,7 +185,7 @@
       setWorkspaceDirs: 'Tracked workspace dirs (comma/semicolon, empty = current dir only)',
       setDesktop: 'Create desktop shortcut', setDesktopInfo: 'Desktop dir',
       setSchedule: 'Scheduled snapshots', setScheduleEnabled: 'Enable scheduled snapshots', setScheduleMs: 'Interval (min, ≥1)',
-      setBootHealth: 'Startup health check', setHealthScanHours: 'Startup health check interval (hours)', setHealthScanHoursHint: '0 = check on every startup; 24 = skip when the last check was less than 24h ago', setUpgradeGuard: 'DSH upgrade guard',
+      setBootHealth: 'Startup health check', setHealthScanHours: 'Startup health check interval (hours)', setHealthScanHoursHint: '0 = check on every startup; 24 = skip when the last check was less than 24h ago', setCrashLogKeep: 'Crash record limit', setCrashLogKeepHint: '0 = unlimited; 200 by default, the oldest records are trimmed', snapVerified: 'Verified', snapUnverified: 'Unverified', snapVerifiedOn: 'this state booted successfully at {at}', setUpgradeGuard: 'DSH upgrade guard',
       setGuardMode: 'When the guard finds boot blockers', setGuardAsk: 'Ask (auto safe mode after 10s)',
       setGuardOn: 'Enter safe mode automatically', setGuardOff: 'Warn only',
       setGuardShortcut: 'Create the "DSH guarded launch" desktop shortcut',
@@ -763,6 +763,8 @@
     const pluginCount = (s.plugins ?? []).reduce((n, p) => n + ((p.files ?? []).length), 0)
       + (s.profileFiles ?? []).filter((f) => f && f.hash).length;
     const chips = [];
+    // W112：验证徽章。打过标的是「该状态确实从这个配置启动成功过」，没打标的是未验证。
+    chips.push(`<span class="chip${s.verifiedAt ? ' chip-accent' : ''}" title="${esc(s.verifiedAt ? t('snapVerifiedOn').replace('{at}', fmtTime(s.verifiedAt)) : t('snapUnverified'))}">${esc(s.verifiedAt ? t('snapVerified') : t('snapUnverified'))}</span>`);
     if (s.redacted?.length) chips.push(`<span class="chip chip-warn">${t('redacted')}</span>`);
     if (s.stepped) chips.push(`<span class="chip">${t('stepAuto')}</span>`);
     if (s.consumed) chips.push(`<span class="chip">${t('preState')}</span>`);
@@ -1031,9 +1033,14 @@
   }
 
   async function showDiff(id) {
+    // W112：详情标题补一句「该状态曾在某时成功启动」；未验证的快照不写这句。
+    const snapVer = state.snaps.find((s) => s.id === id) ?? null;
+    const verifiedTail = snapVer && snapVer.verifiedAt
+      ? ` · ${esc(t('snapVerifiedOn').replace('{at}', fmtTime(snapVer.verifiedAt)))}`
+      : '';
     openPanel(`
       <div class="panel-head">
-        <h3>${esc(t('diffTitle'))} · <span class="mono">${esc(id)}</span></h3>
+        <h3>${esc(t('diffTitle'))} · <span class="mono">${esc(id)}</span>${verifiedTail}</h3>
         <button type="button" class="close-x" data-close aria-label="${esc(t('close'))}">×</button>
       </div>
       <div class="panel-body diff-root" id="diff-root">${stateBox('loading', { title: t('diffLoading'), sub: t('diffLoadingHint') })}</div>
@@ -1412,6 +1419,7 @@
           <div class="form-grid">
             ${checkRow(t('setBootHealth'), 'set-bootHealth', s.bootHealthEnabled !== false)}
             ${field(t('setHealthScanHours'), `<input type="number" id="set-healthScanHours" min="0" value="${esc(s.healthScanEveryHours ?? 0)}"><span class="hint">${esc(t('setHealthScanHoursHint'))}</span>`)}
+            ${field(t('setCrashLogKeep'), `<input type="number" id="set-crashLogKeep" min="0" value="${esc(s.crashLogKeep ?? 200)}"><span class="hint">${esc(t('setCrashLogKeepHint'))}</span>`)}
             ${checkRow(t('setUpgradeGuard'), 'set-upgradeGuard', s.upgradeGuardEnabled !== false)}
             ${checkRow(t('setDesktop'), 'set-desktop', s.createDesktopShortcut !== false)}
             ${checkRow(t('setGuardShortcut'), 'set-guardShortcut', s.guardShortcutEnabled)}
@@ -1710,6 +1718,7 @@
       scheduledSnapshotMs: Math.round((Number(value('#set-scheduleMs')) || 0) * 60000),
       bootHealthEnabled: checked('#set-bootHealth'),
       healthScanEveryHours: Math.max(0, Number(value('#set-healthScanHours')) || 0),
+      crashLogKeep: Math.max(0, Number(value('#set-crashLogKeep')) || 0),
       upgradeGuardEnabled: checked('#set-upgradeGuard'),
       guardAutoSafeMode: checked('#set-guard-on') ? 'on' : checked('#set-guard-off') ? 'off' : 'ask',
       guardShortcutEnabled: checked('#set-guardShortcut'),
@@ -1729,7 +1738,7 @@
     if (!el) return;
     if (!state.status?.bootAlert) { el.classList.add('hidden'); el.innerHTML = ''; return; }
     const lastGood = state.status.lastGoodSnapshotId;
-    el.innerHTML = `<span>⚠️ ${esc(t('crashBanner'))}${lastGood ? ` ${esc(t('lastGood'))}: <b class="mono">${esc(lastGood)}</b>` : ''}${state.status.autoSafeMode ? ` · ${esc(t('autoSafeModeNote'))}` : ''}</span>` +
+    el.innerHTML = `<span>⚠️ ${esc(t('crashBanner'))}${lastGood ? ` ${esc(t('lastGood'))}: <b class="mono">${esc(lastGood)}</b>` : ''}${state.status.autoSafeMode ? ` · ${esc(t('autoSafeModeNote'))}` : ''}${state.status.lastGoodVerified ? ' · ' + esc(t('snapVerified')) : ''}</span>` +
       (lastGood ? `<span class="cb-actions"><button type="button" class="btn btn-sm btn-danger" id="crash-restore">${esc(t('restoreGood'))}</button></span>` : '');
     el.classList.remove('hidden');
     const btn = $('#crash-restore');

@@ -411,7 +411,7 @@ const server = createServer(async (req, res) => {
         const profilesInfo = await profilesInfoFor(homeNow);
         const profileDetail = profilesInfo.find((p) => p.name === cfg.profileName) ?? null;
         const ownPort = server.address()?.port ?? null;
-        return send(res, 200, { ok: true, canUndo, canRedo, total: list.length, bootAlert: cfg.bootAlert?.crashed === true, crashReason: cfg.bootAlert?.crashReason ?? null, lastGoodSnapshotId: cfg.bootAlert?.lastGoodId ?? lastGood?.id ?? null, safeModeActive: safe.active === true, safeModeEnteredAt: safe.enteredAt ?? null, profiles: [cfg.profileName], profileName: cfg.profileName ?? null, profileSource: cfg.profileSource ?? null, storeRoot: store.root, storeScope: store.scope, sharedStore: store.shared, storeInheritedFrom: cfg.storeInheritedFrom ?? null, instanceName: cfg.instanceName ?? null, instanceSource: cfg.instanceSource ?? null, instancePort: cfg.instancePort ?? null, port: ownPort, homeDir: homeNow, settingsFile: cfg.settingsFile, instancesFile: SETTINGS_FILE, mode: 'local', profileDetail, profilesInfo });
+        return send(res, 200, { ok: true, canUndo, canRedo, total: list.length, bootAlert: cfg.bootAlert?.crashed === true, crashReason: cfg.bootAlert?.crashReason ?? null, lastGoodSnapshotId: cfg.bootAlert?.lastGoodId ?? lastGood?.id ?? null, lastGoodVerified: lastGood?.verified === true, safeModeActive: safe.active === true, safeModeEnteredAt: safe.enteredAt ?? null, profiles: [cfg.profileName], profileName: cfg.profileName ?? null, profileSource: cfg.profileSource ?? null, storeRoot: store.root, storeScope: store.scope, sharedStore: store.shared, storeInheritedFrom: cfg.storeInheritedFrom ?? null, instanceName: cfg.instanceName ?? null, instanceSource: cfg.instanceSource ?? null, instancePort: cfg.instancePort ?? null, port: ownPort, homeDir: homeNow, settingsFile: cfg.settingsFile, instancesFile: SETTINGS_FILE, mode: 'local', profileDetail, profilesInfo });
       }
       if (method === 'GET' && path === '/api/undo/list') {
         // 第二轮：profile 只做归属标注与统计，不丢数据。
@@ -495,6 +495,8 @@ const server = createServer(async (req, res) => {
         if (typeof body.bootHealthEnabled === 'boolean') cfg.bootHealthEnabled = body.bootHealthEnabled;
         // W123：启动体检节流窗口（小时；负数按 0 处理；与局内同形）
         if (Number.isFinite(body.healthScanEveryHours)) cfg.healthScanEveryHours = Math.max(0, Math.round(body.healthScanEveryHours));
+        // W111：崩溃记录条数上限（0 = 不限；与局内同形）
+        if (Number.isFinite(body.crashLogKeep)) cfg.crashLogKeep = Math.max(0, Math.round(body.crashLogKeep));
         // v0.5.0 F3：DSH 升级护航开关（局外设置面板的复选框同样要能落盘）
         if (typeof body.upgradeGuardEnabled === 'boolean') cfg.upgradeGuardEnabled = body.upgradeGuardEnabled;
         // v0.5.0 F3：崩溃自愈阈值（0 = 关闭）
