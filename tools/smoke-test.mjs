@@ -6689,18 +6689,20 @@ console.log('== W121. six small fixes: backups, dry-run, limit type, bubble i18n
     'W121: undo_recent declares a number, clamps 1 / 3 / 50 / 0 to 1..20 and keeps the string-tolerant parse');
 
   // 断言 5：publishResult 函数体内不再直接拼中文，走翻译函数（只判该函数体）。
-  const cliSrcW121 = await readFile(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8');
+  // 换行先归一：仓库里存的是 LF，Windows 工作树因 autocrlf 是 CRLF，断言不能依赖检出形态。
+  const cliSrcW121 = (await readFile(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')).replace(/\r\n/g, '\n');
   const pbStartW121 = cliSrcW121.indexOf('function publishResult(r, label) {');
-  const pbEndW121 = cliSrcW121.indexOf('\r\n\t\t}', pbStartW121);
+  const pbEndW121 = cliSrcW121.indexOf('\n\t\t}', pbStartW121);
   const pbBodyW121 = (pbStartW121 >= 0 && pbEndW121 > pbStartW121) ? cliSrcW121.slice(pbStartW121, pbEndW121) : '';
   check(pbBodyW121.length > 0 && !/[\u4e00-\u9fff]/.test(pbBodyW121)
     && pbBodyW121.includes('moduleT("ok.undo"') && pbBodyW121.includes('moduleT("err"'),
     'W121: publishResult has no hard-coded Chinese left and goes through the translation function');
 
   // 断言 6：importSnapshots 里不再有未使用的 dirs 声明，模块导入照常。
-  const coreSrcW121 = await readFile(fileURLToPath(new URL('../lib/core.mjs', import.meta.url)), 'utf8');
+  // 同样先归一到 LF，函数结束标记用 '\n}\n'。
+  const coreSrcW121 = (await readFile(fileURLToPath(new URL('../lib/core.mjs', import.meta.url)), 'utf8')).replace(/\r\n/g, '\n');
   const impStartW121 = coreSrcW121.indexOf('async function importSnapshots(');
-  const impEndW121 = coreSrcW121.indexOf('\r\n}\r\n', impStartW121);
+  const impEndW121 = coreSrcW121.indexOf('\n}\n', impStartW121);
   const impBodyW121 = (impStartW121 >= 0 && impEndW121 > impStartW121) ? coreSrcW121.slice(impStartW121, impEndW121) : '';
   check(impBodyW121.length > 0 && impBodyW121.includes('snapDirs') && !impBodyW121.includes('const dirs =')
     && typeof coreW121.importSnapshots === 'function',
