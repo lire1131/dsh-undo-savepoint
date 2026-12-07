@@ -6328,7 +6328,9 @@ console.log('== W125. boot health scan timing ==');
   const evtW125 = JSON.stringify({ type: 'event', seq: 0, time: 1, data: { text: 'x' } }) + '\n';
   const sessW125 = join(homeW125, 'sessions', 'w125-a', 'session.jsonl.zstd');
   await mkdir(dirname(sessW125), { recursive: true });
-  await writeFile(sessW125, zlib.zstdCompressSync(Buffer.from(hdrW125 + evtW125, 'utf8')));
+  // W125：只测计时，会话普查走浅层（按名解析代际与 stat），不需要真正的 zstd 内容，
+  // 这样 Node 20（无 zstd API）也跑得动这三条。
+  await writeFile(sessW125, Buffer.from(hdrW125 + evtW125, 'utf8'));
   const cfgW125 = coreW125.buildConfig({
     profileName: 'w125', homeDir: homeW125, profileDir: profileW125,
     manualDir: join(snapW125, 'manual'), autoDir: join(snapW125, 'auto'), pluginDirs: [],
