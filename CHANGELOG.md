@@ -2,6 +2,37 @@
 
 dsh-undo-savepoint 的重要变更。日期为本地时间（UTC+8)。English version: [CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [未发布]
+
+### 新增
+
+- **`healthTiming` 补上 `okAt` → 体检之间的分段计时（#59）**。此前 `healthTiming` 只覆盖 `healthCheck` 自身，而 `okAt` 写入到体检开始之间还夹着 `readBootState`、`writeBootState`、`verifySnapshotState` 三段，全都没有计时；#59 里那 43.7 秒的缺口落在这段区间，因为没有数字而无法回答。本版把这三段分别计时，写进 `boot-state.json` 的 `healthTiming`：
+
+  | 字段 | 含义 |
+  | --- | --- |
+  | `readBootStateMs` | 读上次 boot-state |
+  | `writeBootStateMs` | 写 `ok:true` / `okAt` |
+  | `verifyMs` | `verifySnapshotState`（配置状态哈希 + 快照清单比对 + 打 verifiedAt） |
+
+  有了这三段，下面这条恒等式就能对账了：
+
+  ```
+  (healthSummary.ts − okAt) ≈ readBootStateMs + writeBootStateMs + verifyMs + totalMs
+  ```
+
+  残差接近 0 = 这段区间每一毫秒都有归属；残差仍是秒级 = 这三段之外还有东西。
+
+  `shouldScanHealth` 是纯函数、微秒级，不单独计，落在残差里。
+
+### 兼容性
+
+- **默认路径完全不变**。不传 `extra.seg` 时三个新字段写 `null`，`healthCheck`、`verifySnapshotState` 的签名与返回结构都不动；启动回调里 `verifySnapshotState(cfg)` 的调用行、体检闸门表达式均保持字面原样（W112 的锚点断言依赖它们）。
+- 体检被 W123 节流跳过时，分段计时写进 `healthTimingSkipped`，方便下次对账。
+
+### 测试
+
+- **新增回归 4 项（W125b）**：传入 `seg` 时三段落盘且值原样；不传时三段为 `null`；分段之和 ≥ `totalMs`；恒等式左侧不会小于体检本身。
+
 ## [0.5.3] - 2026-11-25
 
 ### 修复
