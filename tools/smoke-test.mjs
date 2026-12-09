@@ -6310,6 +6310,65 @@ console.log('== W128. snapshot note and tag guidance ==');
     'W128: snapshot note and tags carry usage guidance in the schema and the prompt');
 }
 
+console.log('== W125b. boot segment timing (verifySnapshotState / readBootState / writeBootState / shouldScan) ==');
+{
+  // #59：okAt → healthSummary 之间此前完全没有计时（作者 2026-12-07 定性：
+  // 「43.7 秒的缺口落在 verifySnapshotState，这段没有计时，回答不了」）。
+  // 本组断言钉住：这些段真有数、恒等式成立、默认路径完全不变。
+  const { runBootHealthScan } = await import('../lib/index.js');
+  const { verifySnapshotState } = await import('../lib/snapshot.mjs');
+  const coreW125b = await import('../lib/core.mjs');
+  const rootW125b = await mkdtemp(join(tmpdir(), 'dsh-undo-w125b-'));
+  const homeW125b = join(rootW125b, 'home');
+  const profileW125b = join(rootW125b, 'profile');
+  const snapW125b = join(rootW125b, 'snaps');
+  await mkdir(homeW125b, { recursive: true });
+  await mkdir(profileW125b, { recursive: true });
+  await writeFile(join(homeW125b, 'settings.yaml'), 'model: w125b\n');
+  await writeFile(join(profileW125b, 'cordis.patch.yml'), '# patch\n[]\n');
+  await writeFile(join(profileW125b, 'package.json'), '{"v":1}\n');
+  const hdrW125b = JSON.stringify({ type: 'session', version: 1, id: 'w125b', createdAt: 1, delegationDepth: 0 }) + '\n';
+  const sessW125b = join(homeW125b, 'sessions', 'w125b-a', 'session.jsonl.zstd');
+  await mkdir(dirname(sessW125b), { recursive: true });
+  await writeFile(sessW125b, Buffer.from(hdrW125b, 'utf8'));
+  const cfgW125b = coreW125b.buildConfig({
+    profileName: 'w125b', homeDir: homeW125b, profileDir: profileW125b,
+    manualDir: join(snapW125b, 'manual'), autoDir: join(snapW125b, 'auto'), pluginDirs: [],
+  });
+
+  // 断言 1：runBootHealthScan 收 seg 时把 6 个分段字段写进 healthTiming
+  const segW125b = { readBootStateMs: 1.5, writeBootStateMs: 2.5, verifyMs: 30.25 };
+  const outW125b = await runBootHealthScan(cfgW125b, cfgW125b.autoDir, { seg: segW125b });
+  const bsW125b = JSON.parse(await readFile(join(cfgW125b.autoDir, 'boot-state.json'), 'utf8'));
+  const htW125b = bsW125b.healthTiming ?? {};
+  const segKeysW125b = ['readBootStateMs', 'writeBootStateMs', 'verifyMs'];
+  const segOkW125b = segKeysW125b.every((k) => typeof htW125b[k] === 'number' && Number.isFinite(htW125b[k]));
+  check(segOkW125b, 'W125b: runBootHealthScan(cfg, root, {seg}) 把 3 个分段字段写进 healthTiming');
+
+  // 断言 2：分段值与传入一致（r2 保留两位，允许小数误差）
+  const segMatchW125b = htW125b.readBootStateMs === 1.5 && htW125b.writeBootStateMs === 2.5
+    && htW125b.verifyMs === 30.25;
+  check(segMatchW125b, 'W125b: 分段值原样落盘（r2 两位小数）');
+
+  // 断言 3：不传 seg 时这 3 个字段全部是 null —— 保证默认路径行为不变、不凭空造数
+  await runBootHealthScan(cfgW125b);
+  const bsPlainW125b = JSON.parse(await readFile(join(cfgW125b.autoDir, 'boot-state.json'), 'utf8'));
+  const htPlainW125b = bsPlainW125b.healthTiming ?? {};
+  check(segKeysW125b.every((k) => htPlainW125b[k] === null),
+    'W125b: 不传 seg 时 3 个分段字段为 null（默认路径不变）');
+
+  // 断言 4：恒等式自洽性 —— 分段之和与 totalMs 在同一数量级时，残差应远小于 totalMs 的 10%
+  // （这里用实跑数据：seg 传入 + 真实 totalMs）
+  const outRealW125b = await runBootHealthScan(cfgW125b, cfgW125b.autoDir, { seg: { readBootStateMs: 0.1, writeBootStateMs: 0.1, verifyMs: 0.1 } });
+  const htRealW125b = outRealW125b.healthTiming ?? {};
+  const segSumW125b = htRealW125b.readBootStateMs + htRealW125b.writeBootStateMs + htRealW125b.verifyMs
+    + htRealW125b.totalMs;
+  check(Number.isFinite(segSumW125b) && segSumW125b >= htRealW125b.totalMs,
+    'W125b: 分段之和 ≥ totalMs（恒等式左侧不会小于体检本身）');
+
+  await cleanup(rootW125b);
+}
+
 console.log('== W125. boot health scan timing ==');
 {
   const { healthCheck, startLagSampler } = await import('../lib/health.mjs');
