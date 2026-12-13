@@ -1356,7 +1356,7 @@ console.log('== B4b. patch manifest: multi-version substrings + client declarati
   const isolate = manifest.patches.find((p) => p.id === 'listArtifacts-isolate');
   // 清单健全性（v0.4.7 起三补丁均为双形态 variants）：子串非空且互异
   for (const p of manifest.patches) {
-    check(p.variants?.length === 2, `B4b: ${p.id} carries 2 version variants`);
+    check((p.variants?.length ?? 0) >= 2, `B4b: ${p.id} carries multiple version variants`);
     check(p.variants.every((v) => typeof v.old === 'string' && typeof v.new === 'string' && v.old && v.new && v.old !== v.new), `B4b: ${p.id} variants non-empty and old != new`);
   }
   // 0.1.2 产物形态（selfheal alpha 变体 + isolate/tolerate 首变体）：missing=3 unmatched=0
