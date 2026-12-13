@@ -6370,6 +6370,54 @@ console.log('== W125. boot health scan timing ==');
   await cleanup(rootW125);
 }
 
+console.log('== W125b. boot segment timing (readBootState / writeBootState / verify) ==');
+{
+  // canary.5：okAt 到体检之间此前没有分段计时。三条断言钉住：seg 落盘、值原样、默认路径不造数。
+  const { runBootHealthScan } = await import('../lib/index.js');
+  const coreW125b = await import('../lib/core.mjs');
+  const rootW125b = await mkdtemp(join(tmpdir(), 'dsh-undo-w125b-'));
+  const homeW125b = join(rootW125b, 'home');
+  const profileW125b = join(rootW125b, 'profile');
+  const snapW125b = join(rootW125b, 'snaps');
+  await mkdir(homeW125b, { recursive: true });
+  await mkdir(profileW125b, { recursive: true });
+  await writeFile(join(homeW125b, 'settings.yaml'), 'model: w125b\n');
+  await writeFile(join(profileW125b, 'cordis.patch.yml'), '# patch\n[]\n');
+  await writeFile(join(profileW125b, 'package.json'), '{"v":1}\n');
+  const hdrW125b = JSON.stringify({ type: 'session', version: 1, id: 'w125b', createdAt: 1, delegationDepth: 0 }) + '\n';
+  const sessW125b = join(homeW125b, 'sessions', 'w125b-a', 'session.jsonl.zstd');
+  await mkdir(dirname(sessW125b), { recursive: true });
+  // 浅层普查按文件名解析代际、只 stat，正文不需要真正的 zstd 内容，Node 20 也能跑。
+  await writeFile(sessW125b, Buffer.from(hdrW125b, 'utf8'));
+  const cfgW125b = coreW125b.buildConfig({
+    profileName: 'w125b', homeDir: homeW125b, profileDir: profileW125b,
+    manualDir: join(snapW125b, 'manual'), autoDir: join(snapW125b, 'auto'), pluginDirs: [],
+  });
+  const segKeysW125b = ['readBootStateMs', 'writeBootStateMs', 'verifyMs'];
+
+  // 断言 1：传 seg 时三个分段字段落盘
+  const segW125b = { readBootStateMs: 1.5, writeBootStateMs: 2.5, verifyMs: 30.25 };
+  await runBootHealthScan(cfgW125b, cfgW125b.autoDir, { seg: segW125b });
+  const bsW125b = JSON.parse(await readFile(join(cfgW125b.autoDir, 'boot-state.json'), 'utf8'));
+  const htW125b = bsW125b.healthTiming ?? {};
+  check(segKeysW125b.every((k) => typeof htW125b[k] === 'number' && Number.isFinite(htW125b[k])),
+    'W125b: runBootHealthScan(cfg, root, {seg}) writes the 3 segment fields into healthTiming');
+
+  // 断言 2：分段值原样落盘（r2 保留两位小数，不误伤小数）
+  check(htW125b.readBootStateMs === 1.5 && htW125b.writeBootStateMs === 2.5 && htW125b.verifyMs === 30.25,
+    'W125b: segment values land unchanged (two decimals kept)');
+
+  // 断言 3：不传 seg 时三个字段为 null，默认路径不造数
+  await runBootHealthScan(cfgW125b);
+  const bsPlainW125b = JSON.parse(await readFile(join(cfgW125b.autoDir, 'boot-state.json'), 'utf8'));
+  const htPlainW125b = bsPlainW125b.healthTiming ?? {};
+  check(segKeysW125b.every((k) => htPlainW125b[k] === null),
+    'W125b: without seg the 3 segment fields are null (default path unchanged)');
+
+  await cleanup(rootW125b);
+}
+
+
 console.log('== W115. restore window vs watcher race ==');
 {
   const coreW115 = await import('../lib/core.mjs');

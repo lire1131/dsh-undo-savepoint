@@ -18,9 +18,16 @@
           "note": "0.1.2-rc.1+（appendBatch(storage, …)，DSH 0.1.2-rc.1 产物实测命中）",
           "old": "\t/** Durably append a batch, lazily materializing the file when not yet present. */\n\tasync appendBatch(storage, events, isMaterialized) {\n\t\tawait this.ensureRootEncoding();\n\t\tif (isMaterialized) await this.appendLines(storage.meta, events);\n\t\telse await this.materialize(storage, events);\n\t}",
           "new": "\t/** Durably append a batch, lazily materializing the file when not yet present. */\n\tasync appendBatch(storage, events, isMaterialized) {\n\t\tawait this.ensureRootEncoding();\n\t\tif (isMaterialized) {\n\t\t\ttry {\n\t\t\t\tawait this.appendLines(storage.meta, events);\n\t\t\t} catch (error) {\n\t\t\t\tif (isENOENT(error)) await this.materialize(storage, events);\n\t\t\t\telse throw error;\n\t\t\t}\n\t\t} else await this.materialize(storage, events);\n\t}"
+        },
+        {
+          "note": "DSH 0.3.0-rc.1 形态：appendBatch 改名为 persistBatch(header, events, isMaterialized, inheritedEventCount)，无 ENOENT 自愈。",
+          "old": "\tasync persistBatch(header, events, isMaterialized, inheritedEventCount) {\n\t\tthis.coldLogMemo.delete(header.id);\n\t\tawait this.ensureRootEncoding();\n\t\tif (isMaterialized) await this.appendLines(header, events);\n\t\telse {\n\t\t\tawait this.materialize(header, inheritedEventCount, events);\n\t\t\tthis.tracker.materialized(header.id);\n\t\t}\n\t}",
+          "new": "\tasync persistBatch(header, events, isMaterialized, inheritedEventCount) {\n\t\tthis.coldLogMemo.delete(header.id);\n\t\tawait this.ensureRootEncoding();\n\t\tif (isMaterialized) {\n\t\t\ttry {\n\t\t\t\tawait this.appendLines(header, events);\n\t\t\t} catch (error) {\n\t\t\t\tif (isENOENT(error)) await this.materialize(header, inheritedEventCount, events);\n\t\t\t\telse throw error;\n\t\t\t}\n\t\t} else {\n\t\t\tawait this.materialize(header, inheritedEventCount, events);\n\t\t\tthis.tracker.materialized(header.id);\n\t\t}\n\t}"
         }
       ],
-      "obsoletedOn": ["0.1.5"],
+      "obsoletedOn": [
+        "0.1.5"
+      ],
       "obsoletedNote": "DSH 0.1.5 起官方 appendBatch 已重写，原竞态被消解，产物中不再存在 old/new 锚点，无锚点属预期（0.1.5-rc.1 与 0.1.5-rc.2 实测）。"
     },
     {
@@ -37,7 +44,12 @@
           "old": "\t\t\t\ttry {\n\t\t\t\t\theader = await this.readGenerationHeader(selected, void 0, signal);\n\t\t\t\t} catch (error) {\n\t\t\t\t\tif (error instanceof SessionFormatUnsupportedError) continue;\n\t\t\t\t\tthrow error;\n\t\t\t\t}",
           "new": "\t\t\t\ttry {\n\t\t\t\t\theader = await this.readGenerationHeader(selected, void 0, signal);\n\t\t\t\t} catch (error) {\n\t\t\t\t\tsignal?.throwIfAborted();\n\t\t\t\t\tif (error instanceof SessionFormatUnsupportedError) continue;\n\t\t\t\t\t// A corrupt artifact must never take down the whole session\n\t\t\t\t\t// listing (and therefore DSH boot): quarantine it with a\n\t\t\t\t\t// warning and keep every other session visible.\n\t\t\t\t\tif (typeof error?.message === \"string\" && error.message.startsWith(\"corrupt Zstandard session log:\")) {\n\t\t\t\t\t\tconsole.warn(`[session-persistence-jsonl] skipping unreadable session artifact: ${selected.sourcePath} (${error.message})`);\n\t\t\t\t\t\tcontinue;\n\t\t\t\t\t}\n\t\t\t\t\tthrow error;\n\t\t\t\t}"
         }
-      ]
+      ],
+      "obsoletedOn": [
+        "0.2",
+        "0.3"
+      ],
+      "obsoletedNote": "DSH 0.2.2 起官方 readListedHeader 已隔离 SessionPersistenceCorruptionError，无锚点属预期。"
     },
     {
       "id": "readFirstZstdLine-tolerant",
@@ -52,6 +64,11 @@
           "note": "兼容检测形态：仅用于识别 0.1.2 上已应用旧补丁的产物（new 含 parseHeaderMeta 调用，仅 0.1.2 产物存在该函数）。不用于新 apply。",
           "old": "\t\t\t\tsignal?.throwIfAborted();\n\t\t\t\tassertZstdHeaderFrame(plaintext);\n\t\t\t\treturn plaintext.subarray(0, -1).toString(\"utf8\");",
           "new": "\t\t\t\tsignal?.throwIfAborted();\n\t\t\t\ttry {\n\t\t\t\t\tassertZstdHeaderFrame(plaintext);\n\t\t\t\t\treturn plaintext.subarray(0, -1).toString(\"utf8\");\n\t\t\t\t} catch (error) {\n\t\t\t\t\t// Tolerate logs whose first frame carries more than the header\n\t\t\t\t\t// line (e.g. whole-log single-frame artifacts written by legacy\n\t\t\t\t\t// repair tooling): the header is still the first line of the\n\t\t\t\t\t// concatenated plaintext stream. Accept it only when that first\n\t\t\t\t\t// line is a well-formed session header; anything else is treated\n\t\t\t\t\t// as unreadable and skipped by the caller instead of failing\n\t\t\t\t\t// the entire listing.\n\t\t\t\t\tconst nl = plaintext.indexOf(10);\n\t\t\t\t\tif (nl <= 0) return void 0;\n\t\t\t\t\tconst meta = parseHeaderMeta(plaintext.subarray(0, nl).toString(\"utf8\"));\n\t\t\t\t\tif (meta === void 0) return void 0;\n\t\t\t\t\treturn plaintext.subarray(0, nl).toString(\"utf8\");\n\t\t\t\t}"
+        },
+        {
+          "note": "DSH 0.3.0-rc.1 形态：readFirstZstdLine 内多一层 try 嵌套（5 tab），语义同优先形态。",
+          "old": "\t\t\t\t\tsignal?.throwIfAborted();\n\t\t\t\t\tassertZstdHeaderFrame(plaintext);\n\t\t\t\t\treturn plaintext.subarray(0, -1).toString(\"utf8\");",
+          "new": "\t\t\t\t\tsignal?.throwIfAborted();\n\t\t\t\t\ttry {\n\t\t\t\t\t\tassertZstdHeaderFrame(plaintext);\n\t\t\t\t\t\treturn plaintext.subarray(0, -1).toString(\"utf8\");\n\t\t\t\t\t} catch (error) {\n\t\t\t\t\t\tconst nl = plaintext.indexOf(10);\n\t\t\t\t\t\tif (nl <= 0) return void 0;\n\t\t\t\t\t\tlet meta;\n\t\t\t\t\t\ttry {\n\t\t\t\t\t\t\tmeta = JSON.parse(plaintext.subarray(0, nl).toString(\"utf8\"));\n\t\t\t\t\t\t} catch {\n\t\t\t\t\t\t\treturn void 0;\n\t\t\t\t\t\t}\n\t\t\t\t\t\tif (meta === null || typeof meta !== \"object\" || meta.type !== \"session\" || typeof meta.version !== \"number\") return void 0;\n\t\t\t\t\t\treturn plaintext.subarray(0, nl).toString(\"utf8\");\n\t\t\t\t\t}"
         }
       ]
     }
