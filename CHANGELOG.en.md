@@ -2,6 +2,42 @@
 
 Notable changes to dsh-undo-savepoint. Dates are in local time (UTC+8). 中文版:[CHANGELOG.md](CHANGELOG.md)
 
+## [0.5.4] - 2026-12-13
+
+### Added
+
+- **Startup health timings**. Stage timings, event loop metrics and the three segments between okAt and the health check are written to `healthTiming` in `boot-state.json` (#59).
+- **Visible snapshot gaps**. The list shows how many files are missing, the detail view lists paths and reasons, and the boot health check warns about the most recent incomplete snapshot.
+- **Crash records**. A failed boot records the reason, the log tail and the most recent usable snapshot, visible in the doctor and the panel.
+- **Verified snapshot markers**. A successful boot marks the snapshot matching the current state. The list shows `[verified]` and rollback prefers the verified version.
+- **Snapshot note and tag guidance**. The system prompt and tool descriptions now guide the model to pass a note and tags when creating a manual snapshot.
+- **Recovery drill scenarios**. Six manual drills now live in the repository, covering truncation, patch corruption and dependency desync.
+
+### Changed
+
+- **Plugin code capture is on by default**. An empty plugin directory means auto-discovery. An empty array no longer disables capture.
+- **The boot health check no longer walks the whole store**. It does the session census, patch status and free-space checks, and counts sizes only on request.
+- **The boot health check supports an hourly window**. Startup skips the scan inside the configured window (#59).
+- **Read-only tools pass during a running session**. Default calls to the doctor and scan tools are no longer blocked by the session gate. Calls that write still are.
+- **Desktop host versions are readable**. Plain Node reads host package versions from `app.asar`, so three host-internal packages are no longer misreported as shadow.
+- **DSH 0.3.0 support**. The tolerance patch manifest carries the 0.3.0 code shape, and the session guard uses the correct service name.
+
+### Fixed
+
+- **Message-level undo actually restores files**. It used to record relative paths and empty fingerprints, skip silently and still report success. It now records absolute paths per session workspace and skips files rewritten by later messages.
+- **Rollback content is no longer garbage-collected**. Snapshot cleanup counts the recorded before-content of message batches, so undo no longer reports missing content.
+- **Partial restore failures are listed**. Each restore loop isolates per-file failures, reports paths and reasons in the result and the rollback log, and labels the result as partial.
+- **Restores no longer leave half-restored snapshots**. A restore no longer appends an empty snapshot, keeping the redo window and the session state consistent.
+- **Boot state no longer misreports crashes**. A clean shutdown is no longer counted as a crash on the next start.
+- **The write gate never worked**. The session guard looked up the wrong service name and always evaluated to false. It now blocks write-disc tools while a session is running (#59).
+- **Tests interrupted inside the installed package**. `.github` is not shipped, so the test suite failed on the missing CI config. It now skips the assertions that need it.
+- **Scanning on a Node without zstd shows a notice**. It no longer throws an engine error.
+
+### Tests
+
+- Smoke tests grew from 748 to 842, covering plugin capture, visible gaps, message-level undo, the restore window, crash records, verified markers and boot health timings.
+- Recovery drill documentation was added: six manual scenarios, not part of CI.
+
 ## [0.5.3] - 2026-11-25
 
 ### Fixed
