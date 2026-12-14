@@ -2,6 +2,21 @@
 
 Notable changes to dsh-undo-savepoint. Dates are in local time (UTC+8). 中文版:[CHANGELOG.md](CHANGELOG.md)
 
+## [0.5.5] - 2026-12-14
+
+### Changed
+
+- **DSH 0.3.0-rc.2 support**. The session-archive tolerance patches still match the rc.2 build, so no new variant is needed.
+
+### Fixed
+
+- **The host version is unreadable in the desktop asar layout**. Once the desktop app packs its runtime into app.asar, version probing only tried the product tree and dependency resolution, and neither can read inside the archive, so the upgrade guard stayed silent. It now also checks the runtime install anchor and the environment variable, and reads through the archive-aware reader.
+- **The doctor reports data needed by message-level undo as orphans**. Orphan detection counted snapshot references only and missed message-batch references, so the reclaim tool never removed the reported orphans, and deleting them by hand would break message undo. Both now share one reference set.
+
+### Tests
+
+- The smoke suite grows from 842 to 846 checks, covering the desktop asar install-anchor host-version read and the orphan blob judgement.
+
 ## [0.5.4] - 2026-12-13
 
 ### Added
