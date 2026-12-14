@@ -4883,7 +4883,7 @@ console.log('== W48. install anchor, host-managed bundles, desktop safe-mode ref
   // E80：宿主注入的 DSH_PROFILE / DSH_UNDO_* 会抢跑通道，子进程环境必须干净。
   const env48 = (extra) => {
     const e = { ...process.env, ...extra, DSH_UNDO_LANG: 'en', DSH_UNDO_NO_DESKTOP: '1' };
-    delete e.DSH_PROFILE; delete e.DSH_UNDO_SETTINGS; delete e.DSH_UNDO_ROOT;
+    delete e.DSH_PROFILE; delete e.DSH_UNDO_SETTINGS; delete e.DSH_UNDO_ROOT; delete e.DSH_INSTALL_DIR;
     return e;
   };
   const run48 = (env, args) => new Promise((resolve) => {
@@ -7001,6 +7001,97 @@ console.log('== W121. six small fixes: backups, dry-run, limit type, bubble i18n
   await cleanup(fx1W121.rootW);
   await cleanup(fx2W121.rootW);
   await cleanup(fx3W121.rootW);
+}
+console.log('== W131. doctor orphan detection shares the undo_compact reference set ==');
+{
+  const coreW131 = await import('../lib/core.mjs');
+  const rootW131 = await mkdtemp(join(tmpdir(), 'dsh-undo-w122-'));
+  const homeW131 = join(rootW131, 'home');
+  const profW131 = join(homeW131, 'profiles', 'web');
+  const autoW131 = join(homeW131, 'undo-snapshots', 'auto');
+  const manW131 = join(homeW131, 'undo-snapshots', 'manual');
+  const blobW131 = join(homeW131, 'undo-snapshots', 'blobs');
+  const opsW131 = join(autoW131, 'message-ops');
+  for (const d of [profW131, autoW131, manW131, blobW131, opsW131]) await mkdir(d, { recursive: true });
+  await writeFile(join(homeW131, 'settings.yaml'), 'model: w122\n');
+  await writeFile(join(profW131, 'package.json'), '{"name":"w122","dsh":{"profile":{"bundles":[]}}}\n');
+  const cfgW131 = coreW131.buildConfig({
+    profileName: 'web', homeDir: homeW131, profileDir: profW131, manualDir: manW131, autoDir: autoW131, pluginDirs: [],
+  });
+
+  // 两条 blob：hasMsg 只被消息批次引用，hasNone 无人引用。
+  const hasMsgW131 = 'a'.repeat(40);
+  const hasNoneW131 = 'b'.repeat(40);
+  await writeFile(join(blobW131, hasMsgW131), 'before-content\n');
+  await writeFile(join(blobW131, hasNoneW131), 'lost-content\n');
+  await writeFile(join(opsW131, 'msg-w122.json'), JSON.stringify({ ops: [{ path: 'a.txt', beforeHash: hasMsgW131 }] }));
+
+  // 断言 1：doctor 不把消息批次引用的 blob 报成孤儿，真孤儿照旧报出（负控）。
+  const repW131 = await coreW131.runDoctor(cfgW131);
+  const orphansW131 = repW131.checks.filter((c) => c.code === 'orphan-blob').map((c) => c.name).join(' ');
+  check(orphansW131.includes(hasNoneW131) && !orphansW131.includes(hasMsgW131),
+    'W131: doctor keeps a message-batch blob out of the orphan list and still reports a real orphan');
+
+  // 断言 2：回收口径同源，compact 保留被批次引用的那份，只删真孤儿。
+  await coreW131.undoCompact(cfgW131);
+  const keptW131 = await readFile(join(blobW131, hasMsgW131), 'utf8').then(() => true, () => false);
+  const goneW131 = await readFile(join(blobW131, hasNoneW131), 'utf8').then(() => true, () => false);
+  check(keptW131 && !goneW131,
+    'W131: undo_compact keeps the message-batch blob and removes the real orphan');
+
+  await cleanup(rootW131);
+}
+console.log('== W132. desktop ASAR install anchor reads the host version ==');
+{
+  const { execFile: execFileW132 } = await import('node:child_process');
+  const libUrlW132 = (f) => pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'lib', f)).href;
+  const rootW132 = await mkdtemp(join(tmpdir(), 'dsh-undo-w132-asar-'));
+  const installW132 = join(rootW132, 'DeepSeek Harness');
+  const archiveW132 = join(installW132, 'resources', 'app.asar');
+  const runtimePkgW132 = Buffer.from(JSON.stringify({ name: '@deepseek-ai/dsh-desktop-runtime', version: '0.3.0-rc.9' }) + '\n');
+  const dshPkgW132 = Buffer.from(JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-w132' }) + '\n');
+  const treeW132 = { files: { dsh: { files: {
+    'package.json': { size: runtimePkgW132.length, offset: '0' },
+    node_modules: { files: { '@deepseek-ai': { files: { dsh: { files: { 'package.json': { size: dshPkgW132.length, offset: String(runtimePkgW132.length) } } } } } } },
+  } } } };
+  const metadataW132 = Buffer.from(JSON.stringify(treeW132));
+  const headerW132 = Buffer.alloc(16);
+  headerW132.writeUInt32LE(4, 0);
+  headerW132.writeUInt32LE(metadataW132.length + 8, 4);
+  headerW132.writeUInt32LE(metadataW132.length + 4, 8);
+  headerW132.writeUInt32LE(metadataW132.length, 12);
+  await mkdir(dirname(archiveW132), { recursive: true });
+  await writeFile(archiveW132, Buffer.concat([headerW132, metadataW132, runtimePkgW132, dshPkgW132]));
+
+  const probeW132 = join(rootW132, 'probe.mjs');
+  await writeFile(probeW132, [
+    `const health = await import(${JSON.stringify(libUrlW132('health.mjs'))});`,
+    `if (process.env.W132_MODE === 'runtime') health.setHostInstallAnchor(process.env.W132_ANCHOR);`,
+    `const v = await health.readDshVersion();`,
+    `console.log(JSON.stringify({ version: v }));`,
+  ].join('\n'));
+  const runProbeW132 = (mode) => new Promise((resolve) => {
+    const env = { ...process.env, W132_MODE: mode, W132_ANCHOR: join(archiveW132, 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json') };
+    delete env.DSH_ROOT;
+    delete env.DSH_INSTALL_DIR;
+    if (mode === 'env') env.DSH_INSTALL_DIR = join(archiveW132, 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
+    execFileW132(process.execPath, [probeW132], { env, cwd: rootW132, timeout: 30000 }, (err, stdout, stderr) => resolve({
+      code: err ? (err.code ?? 1) : 0,
+      out: String(stdout ?? '').trim(),
+      err: String(stderr ?? ''),
+    }));
+  });
+
+  const envRun = await runProbeW132('env');
+  const envJson = (() => { try { return JSON.parse(envRun.out.split('\n').pop() || '{}'); } catch { return {}; } })();
+  check(envRun.code === 0 && envJson.version === '0.3.0-w132',
+    'W132: DSH_INSTALL_DIR anchor resolves the host version inside app.asar (plain Node)');
+  const runtimeRun = await runProbeW132('runtime');
+  const runtimeJson = (() => { try { return JSON.parse(runtimeRun.out.split('\n').pop() || '{}'); } catch { return {}; } })();
+  check(runtimeRun.code === 0 && runtimeJson.version === '0.3.0-w132',
+    'W132: profileContext.installAnchor registered at runtime resolves the host version without the env var');
+
+  await rm(rootW132, { recursive: true, force: true });
 }
 console.log(`\n== RESULT: ${pass} passed, ${fail} failed ==`);
 process.exit(fail > 0 ? 1 : 0);
