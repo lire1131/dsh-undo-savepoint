@@ -7093,5 +7093,363 @@ console.log('== W132. desktop ASAR install anchor reads the host version ==');
 
   await rm(rootW132, { recursive: true, force: true });
 }
+
+console.log('== W134. undo_message guard covers every op of a multi-write path ==');
+{
+  const coreW134 = await import('../lib/core.mjs');
+  const rootW134 = await mkdtemp(join(tmpdir(), 'dsh-undo-w134-'));
+  try {
+    const homeW134 = join(rootW134, 'home'), profileW134 = join(rootW134, 'profiles', 'web');
+    const manualW134 = join(rootW134, 'snaps', 'manual'), autoW134 = join(rootW134, 'snaps', 'auto');
+    await mkdir(homeW134, { recursive: true }); await mkdir(profileW134, { recursive: true }); await mkdir(autoW134, { recursive: true });
+    const cfgW134 = coreW134.buildConfig({ profileName: 'web', homeDir: homeW134, profileDir: profileW134, manualDir: manualW134, autoDir: autoW134, pluginDirs: [] });
+    const fW134 = join(rootW134, 'a.txt');
+    const hW134 = (s) => coreW134.sha1Hex(Buffer.from(s, 'utf8'));
+    await coreW134.writeBlob(cfgW134, hW134('ORIGINAL'), Buffer.from('ORIGINAL'));
+    await coreW134.writeBlob(cfgW134, hW134('FIRST'), Buffer.from('FIRST'));
+    const seedW134 = async (batchId, later) => {
+      await coreW134.appendMessageOp(cfgW134, { batchId, messageId: 'm1', op: { tool: 'write', path: fW134, root: rootW134, beforeHash: hW134('ORIGINAL'), beforeExists: true, afterHash: hW134('FIRST'), afterExists: true, ts: 1 } });
+      await coreW134.appendMessageOp(cfgW134, { batchId, messageId: 'm1', op: { tool: 'edit', path: fW134, root: rootW134, beforeHash: hW134('FIRST'), beforeExists: true, afterHash: hW134('SECOND'), afterExists: true, ts: 2 } });
+      if (later !== undefined) await writeFile(fW134, later);
+    };
+    // 1) 多写同路径 + 后续被修改：整个路径必须跳过，文件保持 LATER。
+    await seedW134('w134-batch-guarded', 'LATER');
+    const r1 = await coreW134.undoMessage(cfgW134, 'w134-batch-guarded');
+    check((await readFile(fW134, 'utf8')) === 'LATER' && r1.changed.length === 0 && r1.skipped.length === 1,
+      'W134: a later-modified file keeps its current content when the batch wrote it more than once');
+    // 2) 多写同路径且未被后续修改：逆序恢复，回到批次前内容。
+    await seedW134('w134-batch-clean', 'SECOND');
+    const r2 = await coreW134.undoMessage(cfgW134, 'w134-batch-clean');
+    check((await readFile(fW134, 'utf8')) === 'ORIGINAL' && r2.skipped.length === 0 && r2.changed.length === 2,
+      'W134: a clean multi-write batch still restores the pre-batch content');
+    // 3) 先创建后编辑、后续又被修改：不得删除后续文件。
+    const seedCreateEditW134 = async (batchId, later) => {
+      await coreW134.appendMessageOp(cfgW134, { batchId, messageId: 'm2', op: { tool: 'write', path: fW134, root: rootW134, beforeHash: null, beforeExists: false, afterHash: hW134('FIRST'), afterExists: true, ts: 3 } });
+      await coreW134.appendMessageOp(cfgW134, { batchId, messageId: 'm2', op: { tool: 'edit', path: fW134, root: rootW134, beforeHash: hW134('FIRST'), beforeExists: true, afterHash: hW134('SECOND'), afterExists: true, ts: 4 } });
+      if (later !== undefined) await writeFile(fW134, later);
+    };
+    await seedCreateEditW134('w134-batch-create-guarded', 'LATER');
+    const r3 = await coreW134.undoMessage(cfgW134, 'w134-batch-create-guarded');
+    check((await readFile(fW134, 'utf8')) === 'LATER' && r3.changed.length === 0 && r3.deleted.length === 0,
+      'W134: a file created and edited in one batch is not deleted after a later modification');
+    // 4) 先创建后编辑、后续未改动：整个批次撤回后文件应被删除（既有语义保持）。
+    await seedCreateEditW134('w134-batch-create-clean', 'SECOND');
+    const r4 = await coreW134.undoMessage(cfgW134, 'w134-batch-create-clean');
+    let existsW134 = true; try { await readFile(fW134); } catch { existsW134 = false; }
+    check(!existsW134 && r4.deleted.length === 1 && r4.skipped.length === 0,
+      'W134: a clean create-then-edit batch still deletes the created file on undo');
+  } finally {
+    await rm(rootW134, { recursive: true, force: true });
+  }
+}
+
+console.log('== W135. plugin auto-discovery reads the real profile and shared node_modules ==');
+{
+  const coreW135 = await import('../lib/core.mjs');
+  const rootW135 = await mkdtemp(join(tmpdir(), 'dsh-undo-w135-'));
+  const prevPluginDirsW135 = process.env.DSH_PLUGIN_DIRS;
+  try {
+    delete process.env.DSH_PLUGIN_DIRS;
+    const homeW135 = join(rootW135, 'home');
+    const profileW135 = join(rootW135, 'profiles', 'web');
+    const profileNmW135 = join(profileW135, 'node_modules');
+    const sharedNmW135 = join(homeW135, 'profiles', 'node_modules');
+    const paW135 = join(rootW135, 'plugins', 'dsh-w135-alpha');
+    const pbW135 = join(rootW135, 'plugins', 'dsh-w135-beta');
+    for (const [name, dir] of [['dsh-w135-alpha', paW135], ['dsh-w135-beta', pbW135]]) {
+      await mkdir(join(dir, 'lib'), { recursive: true });
+      await writeFile(join(dir, 'package.json'), JSON.stringify({ name, version: '0.1.0' }) + '\n');
+      await writeFile(join(dir, 'lib', 'index.js'), 'export const x = 1;\n');
+    }
+    await mkdir(profileNmW135, { recursive: true }); await mkdir(sharedNmW135, { recursive: true });
+    const linkTypeW135 = process.platform === 'win32' ? 'junction' : 'dir';
+    await symlink(paW135, join(profileNmW135, 'dsh-w135-alpha'), linkTypeW135);
+    await symlink(pbW135, join(sharedNmW135, 'dsh-w135-beta'), linkTypeW135);
+    await symlink(paW135, join(sharedNmW135, 'dsh-w135-alpha'), linkTypeW135);
+    const realW135 = (await realpath(rootW135)).toLowerCase();
+    const withinW135 = async (c) => (await coreW135.discoverPlugins(c))
+      .filter((p) => { const d = String(p.dir).toLowerCase(); return d.startsWith(rootW135.toLowerCase()) || d.startsWith(realW135); })
+      .map((p) => p.name);
+    const cfgW135 = { homeDir: homeW135, profileDir: profileW135, profileName: 'web', pluginDirs: [] };
+    const namesW135 = await withinW135(cfgW135);
+    check(namesW135.includes('dsh-w135-alpha'), 'W135: a junction under <profileDir>/node_modules is discovered');
+    check(namesW135.includes('dsh-w135-beta'), 'W135: a junction under the shared profiles/node_modules is discovered');
+    check(namesW135.filter((n) => n === 'dsh-w135-alpha').length === 1, 'W135: the same target linked in both trees is collected once');
+    const fullW135 = coreW135.buildConfig({ profileName: 'web', homeDir: homeW135, profileDir: profileW135, manualDir: join(rootW135, 'm'), autoDir: join(rootW135, 'a'), pluginDirs: [] });
+    const snapW135 = await coreW135.createSnapshot(fullW135, 'manual', 'w135-test');
+    const alphaW135 = (snapW135.plugins ?? []).find((p) => p.name === 'dsh-w135-alpha');
+    check(alphaW135 && (alphaW135.files ?? []).some((f) => f.path === 'lib/index.js'), 'W135: createSnapshot records code files of a profile node_modules plugin');
+  } finally {
+    if (prevPluginDirsW135 === undefined) delete process.env.DSH_PLUGIN_DIRS; else process.env.DSH_PLUGIN_DIRS = prevPluginDirsW135;
+    await rm(rootW135, { recursive: true, force: true });
+  }
+}
+
+console.log('== W137. watcher echo check keeps home and profile patch events apart ==');
+{
+  const coreW137 = await import('../lib/core.mjs');
+  const rootW137 = await mkdtemp(join(tmpdir(), 'dsh-undo-w137-'));
+  const prevPluginDirsW137 = process.env.DSH_PLUGIN_DIRS;
+  const disposersW137 = [];
+  const toolsW137 = new Map();
+  try {
+    delete process.env.DSH_PLUGIN_DIRS;
+    const homeW137 = join(rootW137, 'home'), profileW137 = join(rootW137, 'profiles', 'web');
+    const manualW137 = join(rootW137, 'snaps', 'manual'), autoW137 = join(rootW137, 'snaps', 'auto');
+    await mkdir(profileW137, { recursive: true }); await mkdir(homeW137, { recursive: true });
+    const homePatchW137 = join(homeW137, 'cordis.patch.yml');
+    const profilePatchW137 = join(profileW137, 'cordis.patch.yml');
+    await writeFile(homePatchW137, '# home v1\n[]\n');
+    await writeFile(profilePatchW137, '# profile v1\n[]\n');
+    await writeFile(join(profileW137, 'package.json'), '{"name":"web","dsh":{"profile":{"bundles":[]}}}\n');
+    const ctxW137 = {
+      tools: { register: (t) => { toolsW137.set(t.name, t); return () => {}; } },
+      systemPrompt: { section: () => () => {} },
+      get: () => undefined,
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposersW137.push(d); return d; },
+      logger: { info: () => {}, warn: () => {} },
+    };
+    apply(ctxW137, { manualDir: manualW137, autoDir: autoW137, homeDir: homeW137, profileDir: profileW137, profileName: 'web', pluginDirs: [], consent: true, createDesktopShortcut: false, watchDebounceMs: 200, autoEnabled: true, bootHealthEnabled: false, scheduledSnapshotEnabled: false });
+    const cfgW137 = coreW137.buildConfig({ profileName: 'web', homeDir: homeW137, profileDir: profileW137, manualDir: manualW137, autoDir: autoW137, pluginDirs: [] });
+    await waitUntil(async () => (await coreW137.listSnapshots(cfgW137)).length >= 1, 5000);
+    const n0W137 = (await coreW137.listSnapshots(cfgW137)).length;
+    await writeFile(profilePatchW137, '# profile v2\n[]\n');
+    const grewAutoW137 = await waitUntil(async () => (await coreW137.listSnapshots(cfgW137)).length > n0W137, 5000);
+    const n1W137 = (await coreW137.listSnapshots(cfgW137)).length;
+    check(grewAutoW137, 'W137: changing the profile patch produces an auto snapshot');
+    const outW137 = await toolsW137.get('undo_restore').execute({ mode: 'undo' }, {});
+    check(String(outW137).includes('Restored snapshot'), 'W137: undo_restore runs in the isolated watcher fixture');
+    await new Promise((r) => setTimeout(r, 900));
+    const n2W137 = (await coreW137.listSnapshots(cfgW137)).length;
+    check(n2W137 === n1W137 + 1, 'W137: echo writes from restore create only the pre-restore snapshot');
+    await writeFile(homePatchW137, '# home v2\n[]\n');
+    const grewHomeW137 = await waitUntil(async () => (await coreW137.listSnapshots(cfgW137)).length > n2W137, 4000);
+    check(grewHomeW137, 'W137: a real home patch change after a restore still produces an auto snapshot');
+  } finally {
+    for (const d of disposersW137.reverse()) { try { d(); } catch { /* ignore */ } }
+    await new Promise((r) => setTimeout(r, 150));
+    if (prevPluginDirsW137 === undefined) delete process.env.DSH_PLUGIN_DIRS; else process.env.DSH_PLUGIN_DIRS = prevPluginDirsW137;
+    await rm(rootW137, { recursive: true, force: true });
+  }
+}
+
+console.log('== W136. busy gate reads Session.log and exempts only the calling session ==');
+{
+  const rootW136 = await mkdtemp(join(tmpdir(), 'dsh-undo-w136-'));
+  try {
+    const homeW136 = join(rootW136, 'home'), profileW136 = join(rootW136, 'profile'), snapW136 = join(rootW136, 'snaps');
+    await mkdir(homeW136, { recursive: true }); await mkdir(profileW136, { recursive: true });
+    await writeFile(join(homeW136, 'settings.yaml'), 'model: x\n');
+    await writeFile(join(profileW136, 'cordis.patch.yml'), '# patch\n[]\n');
+    await writeFile(join(profileW136, 'package.json'), '{"v":1}\n');
+    const makeCtxW136 = (store, map) => ({
+      tools: { register: (t) => { map.set(t.name, t); return () => {}; } },
+      systemPrompt: { section: () => () => {} },
+      get: (key) => (key === 'sessions' ? store : undefined),
+      effect: (fn) => { const d = fn(); return d ?? (() => {}); },
+      logger: { info: () => {}, warn: () => {} },
+    });
+    const cfgW136 = { manualDir: join(snapW136, 'manual'), autoDir: join(snapW136, 'auto'), homeDir: homeW136, profileDir: profileW136, profileName: 'web', watch: false, pluginDirs: [], consent: true, createDesktopShortcut: false };
+    // 1) 真实 Session 形状（log 字段）有未闭合 turn，无调用方会话（REST 或未知调用方）→ 必须拒绝。
+    const tools1W136 = new Map();
+    const openStoreW136 = { list: () => [{ id: 'w136-self', log: [{ type: 'turn/start', data: { turn: 1 } }] }] };
+    apply(makeCtxW136(openStoreW136, tools1W136), cfgW136);
+    await new Promise((r) => setTimeout(r, 300));
+    await tools1W136.get('undo_snapshot').execute({ reason: 'w136-s1' }, {});
+    await writeFile(join(profileW136, 'package.json'), '{"v":2}\n');
+    await tools1W136.get('undo_snapshot').execute({ reason: 'w136-s2' }, {});
+    const blockedW136 = await tools1W136.get('undo_restore').execute({ mode: 'undo' }, {});
+    check(String(blockedW136).includes('A session is running') && (await readFile(join(profileW136, 'package.json'), 'utf8')).includes('"v":2'),
+      'W136: an open turn shaped as Session.log blocks a write without a caller session');
+    // 2) 同一未闭合 turn；工具第二参数带着本会话 id → 只豁免本会话，撤销可用。
+    const tools2W136 = new Map();
+    apply(makeCtxW136(openStoreW136, tools2W136), cfgW136);
+    await new Promise((r) => setTimeout(r, 300));
+    const allowedW136 = await tools2W136.get('undo_restore').execute({ mode: 'undo' }, { agent: { id: 'w136-self' } });
+    check(String(allowedW136).includes('Restored snapshot') && (await readFile(join(profileW136, 'package.json'), 'utf8')).includes('"v":1'),
+      'W136: the calling session is exempted during its own open turn');
+    // 3) 本会话空闲、另一个会话有未闭合 turn → 即使带了本会话 id 也必须拒绝。
+    const tools3W136 = new Map();
+    const otherOpenW136 = { list: () => [{ id: 'w136-self', log: [{ type: 'turn/start' }, { type: 'turn/end' }] }, { id: 'w136-other', log: [{ type: 'turn/start' }] }] };
+    await writeFile(join(profileW136, 'package.json'), '{"v":3}\n');
+    apply(makeCtxW136(otherOpenW136, tools3W136), cfgW136);
+    await new Promise((r) => setTimeout(r, 300));
+    const blockedOtherW136 = await tools3W136.get('undo_restore').execute({ mode: 'undo' }, { agent: { id: 'w136-self' } });
+    check(String(blockedOtherW136).includes('A session is running') && (await readFile(join(profileW136, 'package.json'), 'utf8')).includes('"v":3'),
+      'W136: another session with an open turn still blocks a write from an idle caller');
+    // 4) 所有会话的 log 都以 turn/end 收尾 → 无调用方 id 也放行（空闲态与旧行为一致）。
+    const tools4W136 = new Map();
+    const closedStoreW136 = { list: () => [{ id: 'w136-self', log: [{ type: 'turn/start' }, { type: 'turn/end' }] }] };
+    apply(makeCtxW136(closedStoreW136, tools4W136), cfgW136);
+    await new Promise((r) => setTimeout(r, 300));
+    const closedOutW136 = await tools4W136.get('undo_restore').execute({ mode: 'undo' }, {});
+    check(String(closedOutW136).includes('Restored snapshot'), 'W136: a closed turn in Session.log does not block');
+  } finally {
+    await rm(rootW136, { recursive: true, force: true });
+  }
+}
+
+console.log('== W138. apply_patch input is tracked per affected path ==');
+{
+  const coreW138 = await import('../lib/core.mjs');
+  const rootW138 = await mkdtemp(join(tmpdir(), 'dsh-undo-w138-'));
+  try {
+    check(coreW138.DEFAULT_SETTINGS.fileToolWhitelist.includes('apply_patch'), 'W138: default file tool whitelist includes apply_patch');
+    const cfgW138 = { autoDir: join(rootW138, 'auto'), manualDir: join(rootW138, 'manual'), workspaceDirs: [rootW138], fileToolWhitelist: coreW138.DEFAULT_SETTINGS.fileToolWhitelist, keepMessageOps: 200, profileName: 'w138' };
+    const pubW138 = (name) => join(rootW138, name);
+    const editFileW138 = pubW138('edit.txt'), deleteFileW138 = pubW138('delete.txt'), newFileW138 = pubW138('new.txt');
+    const moveSrcW138 = pubW138('move-src.txt'), moveDstW138 = pubW138('move-dst.txt');
+    await writeFile(editFileW138, 'line1\nold\nline3\n');
+    await writeFile(deleteFileW138, 'bye\n');
+    await writeFile(moveSrcW138, 'move me\n');
+    const patchW138 = [
+      '*** Begin Patch',
+      '*** Update File: edit.txt',
+      '@@',
+      ' line1',
+      '-old',
+      '+new',
+      ' line3',
+      '*** Delete File: delete.txt',
+      '*** Add File: new.txt',
+      '+hello',
+      '*** Update File: move-src.txt',
+      '*** Move to: move-dst.txt',
+      '@@',
+      '-move me',
+      '+move me moved',
+      '*** End Patch',
+    ].join('\n') + '\n';
+    let nextCallsW138 = 0;
+    const nextW138 = async () => {
+      nextCallsW138++;
+      await writeFile(editFileW138, 'line1\nnew\nline3\n');
+      await rm(deleteFileW138);
+      await writeFile(newFileW138, 'hello\n');
+      await writeFile(moveDstW138, 'move me moved\n');
+      await rm(moveSrcW138);
+      return { kind: 'allow' };
+    };
+    const listenerW138 = coreW138.makePreExecuteListener({ cfg: cfgW138, logger: { warn: () => {} } });
+    const gotW138 = await listenerW138({ name: 'apply_patch', arguments: { input: patchW138 }, agent: { id: 'w138-agent', session: { header: { cwd: rootW138 } } } }, nextW138);
+    const batchesW138 = await coreW138.listMessageOps(cfgW138);
+    const batchW138 = batchesW138.find((b) => b.messageId === 'w138-agent');
+    check(gotW138.kind === 'allow' && nextCallsW138 === 1 && !!batchW138 && batchW138.files === 5 && batchW138.tools.includes('apply_patch'),
+      'W138: one apply_patch touching update/delete/add/move records all five affected paths');
+    const undoW138 = await coreW138.undoMessage(cfgW138, batchW138.id);
+    let newGoneW138 = false, moveDstGoneW138 = false;
+    try { await readFile(newFileW138); } catch { newGoneW138 = true; }
+    try { await readFile(moveDstW138); } catch { moveDstGoneW138 = true; }
+    check(undoW138.ok && (await readFile(editFileW138, 'utf8')) === 'line1\nold\nline3\n' && (await readFile(deleteFileW138, 'utf8')) === 'bye\n' && newGoneW138 && (await readFile(moveSrcW138, 'utf8')) === 'move me\n' && moveDstGoneW138,
+      'W138: undo_message restores all five paths changed by the apply_patch batch');
+    // 后续被改过的文件：apply_patch 批次同样受 W134 的守卫保护。
+    const patch2W138 = '*** Begin Patch\n*** Update File: edit.txt\n@@\n-line1\n+LINE1\n line1\n*** End Patch\n';
+    const listener2W138 = coreW138.makePreExecuteListener({ cfg: cfgW138, logger: { warn: () => {} } });
+    const next2W138 = async () => { await writeFile(editFileW138, 'LINE1\nold\nline3\n'); return { kind: 'allow' }; };
+    await listener2W138({ name: 'apply_patch', arguments: { input: patch2W138 }, agent: { id: 'w138-agent-2', session: { header: { cwd: rootW138 } } } }, next2W138);
+    const latestBatchW138 = (await coreW138.listMessageOps(cfgW138)).find((b) => b.messageId === 'w138-agent-2');
+    await writeFile(editFileW138, 'LATER-after-patch\n');
+    const guardW138 = await coreW138.undoMessage(cfgW138, latestBatchW138.id);
+    check(guardW138.skipped.length === 1 && (await readFile(editFileW138, 'utf8')) === 'LATER-after-patch\n',
+      'W138: an apply_patch batch respects the later-modification guard');
+    // 工作区外的补丁路径不记账。
+    const cfgOutW138 = { ...cfgW138, autoDir: join(rootW138, 'auto2'), manualDir: join(rootW138, 'manual2') };
+    const listenerOutW138 = coreW138.makePreExecuteListener({ cfg: cfgOutW138, logger: { warn: () => {} } });
+    const outPatchW138 = '*** Begin Patch\n*** Update File: ../outside-w138.txt\n@@\n-a\n+b\n*** End Patch\n';
+    await listenerOutW138({ name: 'apply_patch', arguments: { input: outPatchW138 }, agent: { id: 'w138-out', session: { header: { cwd: rootW138 } } } }, async () => ({ kind: 'allow' }));
+    check((await coreW138.listMessageOps(cfgOutW138)).length === 0, 'W138: apply_patch paths outside the workspace are not tracked');
+  } finally {
+    await rm(rootW138, { recursive: true, force: true });
+  }
+}
+
+console.log('== W140. diff direction, version state retention, prune blob reclaim, doctor settings path ==');
+{
+  const coreW140 = await import('../lib/core.mjs');
+  const rootW140 = await mkdtemp(join(tmpdir(), 'dsh-undo-w140-'));
+  try {
+    // 1) 快照里有、当前没有（被删除）的 diff 方向文案。
+    const hW140 = join(rootW140, 'home'), pW140 = join(rootW140, 'profile');
+    await mkdir(pW140, { recursive: true }); await mkdir(hW140, { recursive: true });
+    const cfgDiffW140 = coreW140.buildConfig({ profileName: 'web', homeDir: hW140, profileDir: pW140, manualDir: join(rootW140, 'dm'), autoDir: join(rootW140, 'da'), pluginDirs: [] });
+    const sdW140 = join(rootW140, 'sd'); await mkdir(sdW140, { recursive: true });
+    await writeFile(join(sdW140, 'profile-cordis.patch.yml'), '# snap\n[]\n');
+    const snapDeleW140 = { _dir: sdW140, files: [{ name: 'profile-cordis.patch.yml' }], plugins: [], profileFiles: [] };
+    const textDiffW140 = await coreW140.diffSnapshot(cfgDiffW140, snapDeleW140);
+    const structDiffW140 = await coreW140.diffSnapshotStructured(cfgDiffW140, snapDeleW140);
+    const structMsgW140 = (structDiffW140[0]?.removedLines ?? []).join(' ');
+    check(textDiffW140.includes('file was deleted after snapshot') && !textDiffW140.includes('did not exist at snapshot time') && structMsgW140.includes('file was deleted after snapshot'),
+      'W140: diff reports a snapshot-only file as deleted after the snapshot');
+
+    // 2) dshVersionGuard 三场景（子进程隔离 DSH_ROOT 这个模块级常量）。
+    const probeVerW140 = join(rootW140, 'probe-version.mjs');
+    const libUrlW140 = new URL('../lib/health.mjs', import.meta.url).href;
+    await writeFile(probeVerW140, [
+      `const health = await import(${JSON.stringify(libUrlW140)});`,
+      `const args = process.argv.slice(2);`,
+      `const g = await health.dshVersionGuard({ autoDir: args[1] });`,
+      `if (args[2] === 'persist') await health.persistVersionState({ autoDir: args[1] }, g.state);`,
+      `console.log(JSON.stringify({ changed: g.changed, state: g.state }));`,
+    ].join('\n'));
+    const { execFileSync: execFileSyncW140 } = await import('node:child_process');
+    const runVerW140 = (product, auto, persist) => {
+      const out = execFileSyncW140(process.execPath, [probeVerW140, product, auto, persist ? 'persist' : 'no'], { env: { ...process.env, DSH_ROOT: product, DSH_UNDO_LANG: 'en' }, encoding: 'utf8' });
+      return JSON.parse(out.trim().split('\n').pop());
+    };
+    const mkProductW140 = async (dir, pkg) => { await mkdir(join(dir, 'lib'), { recursive: true }); await writeFile(join(dir, 'lib', 'bin.js'), ''); await writeFile(join(dir, 'package.json'), pkg); };
+    const brokenProdW140 = join(rootW140, 'product-broken'); await mkProductW140(brokenProdW140, '{ broken');
+    const validProdW140 = join(rootW140, 'product-valid'); await mkProductW140(validProdW140, JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.9' }));
+    const seedVerW140 = (v) => ({ lastVersion: v, previousVersion: '1.0.0', upgradedAt: '2026-01-01T00:00:00.000Z', lastSeen: '2026-01-01T00:00:00.000Z', upgradedSnapshotId: 'snap-keep' });
+    const autoNullW140 = join(rootW140, 'auto-null'); await mkdir(autoNullW140, { recursive: true });
+    await writeFile(join(autoNullW140, 'dsh-version.json'), JSON.stringify(seedVerW140('2.0.0')) + '\n');
+    const gNullW140 = runVerW140(brokenProdW140, autoNullW140, true);
+    const persistedNullW140 = JSON.parse(await readFile(join(autoNullW140, 'dsh-version.json'), 'utf8'));
+    check(gNullW140.changed === false && gNullW140.state.lastVersion === '2.0.0' && persistedNullW140.lastVersion === '2.0.0' && persistedNullW140.upgradedSnapshotId === 'snap-keep',
+      'W140: an unreadable DSH version does not wipe the previous lastVersion or upgradedSnapshotId');
+    const autoSameW140 = join(rootW140, 'auto-same'); await mkdir(autoSameW140, { recursive: true });
+    await writeFile(join(autoSameW140, 'dsh-version.json'), JSON.stringify(seedVerW140('9.9.9')) + '\n');
+    const gSameW140 = runVerW140(validProdW140, autoSameW140, true);
+    check(gSameW140.changed === false && gSameW140.state.upgradedSnapshotId === 'snap-keep' && gSameW140.state.lastVersion === '9.9.9',
+      'W140: a same-version run keeps upgradedSnapshotId in dsh-version.json');
+    const autoUpW140 = join(rootW140, 'auto-up'); await mkdir(autoUpW140, { recursive: true });
+    await writeFile(join(autoUpW140, 'dsh-version.json'), JSON.stringify(seedVerW140('2.0.0')) + '\n');
+    const gUpW140 = runVerW140(validProdW140, autoUpW140, false);
+    check(gUpW140.changed === true && gUpW140.state.lastVersion === '9.9.9' && gUpW140.state.previousVersion === '2.0.0' && gUpW140.state.upgradedSnapshotId === undefined,
+      'W140: a real upgrade detects the change and drops only the stale upgradedSnapshotId');
+
+    // 3) pruneAuto 同一次调用里回收只被删掉的快照引用的 blob。
+    const rootPruneW140 = join(rootW140, 'prune');
+    const hP140 = join(rootPruneW140, 'home'), pP140 = join(rootPruneW140, 'profile'), plugP140 = join(rootPruneW140, 'plugin');
+    await mkdir(join(plugP140, 'lib'), { recursive: true }); await mkdir(hP140, { recursive: true }); await mkdir(pP140, { recursive: true });
+    await writeFile(join(plugP140, 'package.json'), '{"name":"w140-plugin","version":"1.0.0"}\n');
+    const pluginFileW140 = join(plugP140, 'lib', 'index.js');
+    await writeFile(pluginFileW140, 'const v = 1;\n');
+    const cfgPruneW140 = coreW140.buildConfig({ profileName: 'web', homeDir: hP140, profileDir: pP140, manualDir: join(rootPruneW140, 'manual'), autoDir: join(rootPruneW140, 'auto'), pluginDirs: [plugP140] });
+    cfgPruneW140.keepAuto = 1; cfgPruneW140.autoCleanup = true; cfgPruneW140.pluginDirs = [plugP140];
+    const oldHashW140 = coreW140.sha1Hex(Buffer.from('const v = 1;\n'));
+    await coreW140.createSnapshot(cfgPruneW140, 'auto', 'w140-old');
+    await writeFile(pluginFileW140, 'const v = 2;\n');
+    const newHashW140 = coreW140.sha1Hex(Buffer.from('const v = 2;\n'));
+    await new Promise((r) => setTimeout(r, 20));
+    await coreW140.createSnapshot(cfgPruneW140, 'auto', 'w140-new');
+    const pruneListW140 = await coreW140.listSnapshots(cfgPruneW140);
+    const pruneResW140 = await coreW140.pruneAuto(cfgPruneW140, pruneListW140);
+    const blobExistsW140 = async (p) => { try { await readFile(p); return true; } catch { return false; } };
+    check(pruneResW140.removedAuto === 1 && pruneResW140.removedBlobs >= 1
+      && !(await blobExistsW140(join(coreW140.blobDir(cfgPruneW140), oldHashW140))) && await blobExistsW140(join(coreW140.blobDir(cfgPruneW140), newHashW140)),
+      'W140: blobs referenced only by snapshots removed in this prune are reclaimed in the same pass');
+
+    // 4) runDoctor 的 settings 检查用 cfg.settingsFile，而不是模块级的默认值。
+    const customSettingsW140 = join(rootW140, 'custom-settings.json');
+    await writeFile(customSettingsW140, '{"autoEnabled":true}\n');
+    const cfgDocW140 = { autoDir: join(rootW140, 'doc-auto'), manualDir: join(rootW140, 'doc-manual'), homeDir: join(rootW140, 'doc-home'), profileDir: join(rootW140, 'doc-profile'), settingsFile: customSettingsW140, profileName: 'web' };
+    const docW140 = await coreW140.runDoctor(cfgDocW140, { platform: 'linux', nodeVersion: 'v24.0.0' });
+    const settingsCheckW140 = docW140.checks.find((c) => c.code === 'settings');
+    check(!!settingsCheckW140 && settingsCheckW140.level === 'ok' && String(settingsCheckW140.detail).includes(customSettingsW140),
+      'W140: runDoctor checks cfg.settingsFile instead of the module-level default');
+  } finally {
+    await rm(rootW140, { recursive: true, force: true });
+  }
+}
 console.log(`\n== RESULT: ${pass} passed, ${fail} failed ==`);
 process.exit(fail > 0 ? 1 : 0);

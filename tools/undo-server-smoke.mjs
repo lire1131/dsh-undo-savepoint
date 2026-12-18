@@ -201,6 +201,26 @@ try {
     && writtenA.instances[0].name === 'keepme' && writtenA.current === 'keepme',
     '局外 POST /api/undo/settings 合并写：不丢目标文件里的 instances/current 键');
 
+  // W139：离线设置页会提交 workspaceDirs，POST 必须与局内一样接住字符串或数组并落盘。
+  const wsA139 = join(sandbox, 'ws-a-139'), wsB139 = join(sandbox, 'ws-b-139');
+  const wsPostA = await S.post('settings', { workspaceDirs: `${wsA139};${wsB139}` });
+  const wsGetA = await S.get('settings');
+  const wsFileA = JSON.parse(await readFile(homeBSettings, 'utf8'));
+  const wsExpect139 = [wsA139, wsB139];
+  check(wsPostA.body?.ok === true
+    && JSON.stringify(wsPostA.body.settings.workspaceDirs) === JSON.stringify(wsExpect139)
+    && JSON.stringify(wsGetA.body?.settings?.workspaceDirs) === JSON.stringify(wsExpect139)
+    && JSON.stringify(wsFileA.workspaceDirs) === JSON.stringify(wsExpect139),
+    'W139: undo-server POST settings persists workspaceDirs (string form)');
+  const wsPostB = await S.post('settings', { workspaceDirs: [wsB139] });
+  const wsGetB = await S.get('settings');
+  const wsFileB = JSON.parse(await readFile(homeBSettings, 'utf8'));
+  check(wsPostB.body?.ok === true
+    && JSON.stringify(wsPostB.body.settings.workspaceDirs) === JSON.stringify([wsB139])
+    && JSON.stringify(wsGetB.body?.settings?.workspaceDirs) === JSON.stringify([wsB139])
+    && JSON.stringify(wsFileB.workspaceDirs) === JSON.stringify([wsB139]),
+    'W139: undo-server POST settings persists workspaceDirs (array form)');
+
   // W73（#50）：headerMode 默认 auto / 写入后可读回 / 文件里的非法值回落 auto（与局内同形）。
   const hmDefaultA = await S.get('settings');
   const hmPostA = await S.post('settings', { headerMode: 'compact' });

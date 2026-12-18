@@ -476,6 +476,9 @@ const server = createServer(async (req, res) => {
         // 与局内保持一致：完整可设置项（数组或逗号/分号分隔字符串）
         if (Array.isArray(body.pluginDirs)) cfg.pluginDirs = body.pluginDirs.map((s) => String(s).trim()).filter(Boolean);
         else if (typeof body.pluginDirs === 'string') cfg.pluginDirs = body.pluginDirs.split(/[;,]/).map((s) => s.trim()).filter(Boolean);
+        // W139：与局内一致，workspaceDirs 接受数组或逗号/分号分隔字符串；此前离线设置页会提交它，但这里没处理。
+        if (Array.isArray(body.workspaceDirs)) cfg.workspaceDirs = body.workspaceDirs.map((s) => String(s).trim()).filter(Boolean);
+        else if (typeof body.workspaceDirs === 'string') cfg.workspaceDirs = body.workspaceDirs.split(/[;,]/).map((s) => s.trim()).filter(Boolean);
         if (body.sensitiveMode === 'redact' || body.sensitiveMode === 'keep') cfg.sensitiveMode = body.sensitiveMode;
         // W73（#50）：对话头按钮档位（auto / full / compact），非法值不写入。
         if (body.headerMode === 'auto' || body.headerMode === 'full' || body.headerMode === 'compact') cfg.headerMode = body.headerMode;

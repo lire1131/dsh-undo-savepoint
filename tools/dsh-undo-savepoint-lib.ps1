@@ -1248,7 +1248,7 @@ function Get-UndoDiffText([string]$Id) {
         $hasSnap = Test-Path -LiteralPath $snapPath
         $hasCur = Test-Path -LiteralPath $curPath
         if (-not $hasSnap -and -not $hasCur) { continue }
-        if ($hasSnap -and -not $hasCur) { [void]$sb.AppendLine("$((Get-UndoDestName $f)): file did not exist at snapshot time"); continue }
+        if ($hasSnap -and -not $hasCur) { [void]$sb.AppendLine("$((Get-UndoDestName $f)): file was deleted after snapshot"); continue }
         if (-not $hasSnap -and $hasCur) { [void]$sb.AppendLine("$((Get-UndoDestName $f)): NEW file (absent in snapshot)"); continue }
         # sensitive files (v0.3.2): BOTH diff sides run through redaction —
         # the snapshot side may be an old plaintext snapshot and the current
