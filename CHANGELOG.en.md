@@ -2,6 +2,29 @@
 
 Notable changes to dsh-undo-savepoint. Dates are in local time (UTC+8). 中文版:[CHANGELOG.md](CHANGELOG.md)
 
+## [0.5.6] - 2026-12-18
+
+### Changed
+
+- **DSH 0.3.0-rc.3 and rc.4 support**. The session-archive tolerance patches still match the rc.4 build with no new variant; tool events, the session service and profile migration are unchanged.
+
+### Fixed
+
+- **Message-level undo no longer overwrites later edits**. When a batch wrote the same file more than once and the file was edited afterwards, the whole path is now skipped; untouched repeated writes still restore normally.
+- **Plugin code is captured again**. Auto-discovery now also reads the active profile's node_modules and the shared tree; before this, DSH 0.3.0 snapshots recorded zero plugin files.
+- **Home-level patch edits are no longer mistaken for restore echoes**. Same-named config files are matched by full path, so a real home-level cordis.patch.yml change creates an auto snapshot again.
+- **The running-session gate works on DSH 0.3.0**. It now checks for an unclosed turn and exempts only the session that invoked the tool; panel writes are rejected while the assistant or another session is running.
+- **apply_patch is covered by message-level undo**. Paths affected by add, update, delete and move operations are parsed from the multi-file patch and recorded per path, then restored together.
+- **The offline settings page saves tracked directories**. workspaceDirs is written to the settings file whether submitted as a string or an array.
+- **Diff direction for deleted files is correct**. A file present in the snapshot but missing now is reported as deleted after the snapshot instead of missing at snapshot time.
+- **A failed version read keeps the upgrade record**. When the DSH version cannot be read, the previous version and upgraded snapshot id are kept; a real upgrade still replaces them.
+- **Orphan content is reclaimed in the same cleanup**. Shared content referenced only by snapshots removed in this run is reclaimed in the same pass.
+- **Boot health reads the active instance's settings file**. After switching instances, the settings check no longer points at the startup instance path.
+
+### Tests
+
+- The smoke suite grows from 846 to 873 checks; the undo-server smoke suite grows from 35 to 37, covering the multi-write batch guard, profile plugin discovery, watcher echoes, the session gate, apply_patch tracking and the smaller fixes.
+
 ## [0.5.5] - 2026-12-14
 
 ### Changed

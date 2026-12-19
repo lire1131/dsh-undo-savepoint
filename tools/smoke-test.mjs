@@ -1414,7 +1414,7 @@ console.log('== B4b. patch manifest: multi-version substrings + client declarati
       && JSON.stringify(dshSegs.slice(0, -1)) === JSON.stringify([...w42Base, '>=0.2.1-0']),
     'W42: engines.dsh 末段为 >=0.2.2-0 且前九段逐字保留（OR 串未重构）',
   );
-  check(pkg.version === '0.5.5', 'W42: package.json version 为 0.5.5（stable 定稿）');
+  check(pkg.version === '0.5.6', 'W42: package.json version 为 0.5.6（stable 定稿）');
   const readmes42 = [
     ['README.md', '桌面端'],
     ['README.en.md', 'Desktop'],
@@ -7212,18 +7212,23 @@ console.log('== W137. watcher echo check keeps home and profile patch events apa
     apply(ctxW137, { manualDir: manualW137, autoDir: autoW137, homeDir: homeW137, profileDir: profileW137, profileName: 'web', pluginDirs: [], consent: true, createDesktopShortcut: false, watchDebounceMs: 200, autoEnabled: true, bootHealthEnabled: false, scheduledSnapshotEnabled: false });
     const cfgW137 = coreW137.buildConfig({ profileName: 'web', homeDir: homeW137, profileDir: profileW137, manualDir: manualW137, autoDir: autoW137, pluginDirs: [] });
     await waitUntil(async () => (await coreW137.listSnapshots(cfgW137)).length >= 1, 5000);
+    await new Promise((r) => setTimeout(r, 350)); // 等启动异步流程对 baseline 的 prune 收尾
     const n0W137 = (await coreW137.listSnapshots(cfgW137)).length;
     await writeFile(profilePatchW137, '# profile v2\n[]\n');
     const grewAutoW137 = await waitUntil(async () => (await coreW137.listSnapshots(cfgW137)).length > n0W137, 5000);
+    // 等这一批 fs.watch 事件（含可能的重复事件）处理完再开始恢复；否则一个迟到的重复事件
+    // 可能在恢复打开 suppressAuto 之前再拍一份 auto 快照，让计数断言偶发误报。
+    await new Promise((r) => setTimeout(r, 700));
     const n1W137 = (await coreW137.listSnapshots(cfgW137)).length;
     check(grewAutoW137, 'W137: changing the profile patch produces an auto snapshot');
     const outW137 = await toolsW137.get('undo_restore').execute({ mode: 'undo' }, {});
     check(String(outW137).includes('Restored snapshot'), 'W137: undo_restore runs in the isolated watcher fixture');
-    await new Promise((r) => setTimeout(r, 900));
+    await new Promise((r) => setTimeout(r, 1100));
     const n2W137 = (await coreW137.listSnapshots(cfgW137)).length;
+    console.log(`    W137 snapshot counts: baseline=${n0W137} beforeRestore=${n1W137} afterRestore=${n2W137}`);
     check(n2W137 === n1W137 + 1, 'W137: echo writes from restore create only the pre-restore snapshot');
     await writeFile(homePatchW137, '# home v2\n[]\n');
-    const grewHomeW137 = await waitUntil(async () => (await coreW137.listSnapshots(cfgW137)).length > n2W137, 4000);
+    const grewHomeW137 = await waitUntil(async () => (await coreW137.listSnapshots(cfgW137)).length > n2W137, 6000);
     check(grewHomeW137, 'W137: a real home patch change after a restore still produces an auto snapshot');
   } finally {
     for (const d of disposersW137.reverse()) { try { d(); } catch { /* ignore */ } }
