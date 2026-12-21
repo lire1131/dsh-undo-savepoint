@@ -6437,7 +6437,8 @@ console.log('== W115. restore window vs watcher race ==');
 
   // 断言 1（源码级）：定时器回调先复查 suppressAuto，窗口内不清空 pending。
   const indexTextW115 = await readFile(fileURLToPath(new URL('../lib/index.js', import.meta.url)), 'utf8');
-  const timerW115 = indexTextW115.slice(indexTextW115.indexOf('const pending = new Set()'), indexTextW115.indexOf('cfg.watchDebounceMs'));
+  // W141（#62）：队列改 Map 且延迟走 wait 变量；只换源码定位字面量（维护者 2026-12-21 同意），断言语义不变。
+  const timerW115 = indexTextW115.slice(indexTextW115.indexOf('const pending = new Map()'), indexTextW115.indexOf('}, wait);'));
   const guardW115 = timerW115.indexOf('if (cfg.suppressAuto > 0)');
   const clearW115 = timerW115.indexOf('pending.clear()');
   check(guardW115 >= 0 && clearW115 > guardW115
@@ -7456,5 +7457,255 @@ console.log('== W140. diff direction, version state retention, prune blob reclai
     await rm(rootW140, { recursive: true, force: true });
   }
 }
+
+const sleepIssue62 = (ms) => new Promise((r) => setTimeout(r, ms));
+
+console.log('== W141a. watcher queue math ==');
+{
+  const baseW141 = await import('../lib/base.mjs');
+  const keyA = baseW141.watchPendingKey('C:\\A', 'File.JS');
+  const keyB = baseW141.watchPendingKey('C:\\A', 'File.JS');
+  const keyC = baseW141.watchPendingKey('c:\\a', 'file.js');
+  const qW141 = new Map();
+  for (let i = 0; i < 30; i++) { if (!qW141.has(keyA)) qW141.set(keyA, i); }
+  const bigW141 = new Map();
+  for (let i = 0; i < 6000; i++) bigW141.set(baseW141.watchPendingKey('C:\\p', `f${i}.js`), i);
+  const caseOk = process.platform === 'win32' ? keyA === keyC : keyA !== keyC;
+  check(qW141.size === 1 && keyA === keyB && caseOk, 'W141: pending key dedupes repeated events; Windows paths are case-normalized');
+  check(bigW141.size === 6000, 'W141: 6000 distinct file keys are all retained (no silent drop)');
+  const delayFirst = baseW141.nextWatchDelay({ pendingSize: 1, firstPendingAt: 1000, now: 1000, debounceMs: 1500, maxWaitMs: 10000 });
+  check(delayFirst === 1500, 'W141: first event waits the normal debounce when it is below max wait');
+  const delayNear = baseW141.nextWatchDelay({ pendingSize: 1, firstPendingAt: 1000, now: 10700, debounceMs: 1500, maxWaitMs: 10000 });
+  check(delayNear === 300, 'W141: delay shrinks to the remaining time before the max wait');
+  const delayHit = baseW141.nextWatchDelay({ pendingSize: 1, firstPendingAt: 1000, now: 11000, debounceMs: 1500, maxWaitMs: 10000 });
+  check(delayHit === 0, 'W141: delay becomes 0 once the max wait is reached');
+  const delayHigh = baseW141.nextWatchDelay({ pendingSize: baseW141.WATCH_HIGH_WATER, firstPendingAt: 1000, now: 1000, debounceMs: 1500, maxWaitMs: 10000 });
+  check(delayHigh === 0 && baseW141.WATCH_HIGH_WATER === 4096, 'W141: high-water mark schedules an immediate flush without dropping keys');
+  check(baseW141.watchMaxWaitMs(1500) === 10000 && baseW141.watchMaxWaitMs(60000) === 60000, 'W141: max wait is at least 10s and respects longer user debounce settings');
+}
+
+console.log('== W141b. continuous watcher storm still flushes within max wait ==');
+{
+  const coreW141b = await import('../lib/core.mjs');
+  const rootW141b = await mkdtemp(join(tmpdir(), 'dsh-undo-w141b-'));
+  const disposersW141b = [];
+  try {
+    const homeW141b = join(rootW141b, 'home'), profileW141b = join(rootW141b, 'profiles', 'web');
+    const manualW141b = join(rootW141b, 'snaps', 'manual'), autoW141b = join(rootW141b, 'snaps', 'auto');
+    const patchW141b = join(profileW141b, 'cordis.patch.yml');
+    await mkdir(homeW141b, { recursive: true });
+    await mkdir(profileW141b, { recursive: true });
+    await writeFile(join(homeW141b, 'settings.yaml'), 'model: w141b\n');
+    await writeFile(patchW141b, '# patch v0\n[]\n');
+    await writeFile(join(profileW141b, 'package.json'), '{"name":"web","dsh":{"profile":{"bundles":[]}}}\n');
+    const warnW141b = [];
+    const ctxW141b = { tools: { register: () => () => { } }, systemPrompt: { section: () => () => { } }, get: () => undefined, effect: (fn) => { const d = fn(); if (typeof d === 'function') disposersW141b.push(d); return d; }, logger: { info: () => { }, warn: (...a) => { warnW141b.push(a.map(String).join(' ')); } } };
+    apply(ctxW141b, { manualDir: manualW141b, autoDir: autoW141b, homeDir: homeW141b, profileDir: profileW141b, profileName: 'web', pluginDirs: [], consent: true, createDesktopShortcut: false, keepAuto: 20, keepPre: 10, autoCleanup: true, watchDebounceMs: 300, autoEnabled: true, bootHealthEnabled: false, scheduledSnapshotEnabled: false, upgradeGuardEnabled: false, autoSafeModeAfterFails: 0 });
+    const cfgW141b = coreW141b.buildConfig({ profileName: 'web', homeDir: homeW141b, profileDir: profileW141b, manualDir: manualW141b, autoDir: autoW141b, pluginDirs: [] });
+    await waitUntil(async () => (await coreW141b.listSnapshots(cfgW141b)).length >= 1, 8000);
+    await sleepIssue62(700);
+    // 风暴中只读自己的 autoDir（readdir 很轻），不用 listSnapshots 读全量清单，
+    // 避免采样本身拖慢写入间隔，把“持续风暴”变成有安静期。
+    const autoDirsW141b = async () => (await readdir(autoW141b)).filter((n) => /^\d{8}-\d{6}-[0-9a-f]{4}$/.test(n));
+    const n0W141b = (await autoDirsW141b()).length;
+    const stormStartW141b = Date.now();
+    let duringW141b = 0, writtenW141b = 0;
+    for (let i = 1; i <= 160; i++) {
+      await writeFile(patchW141b, `# patch v${i}\n[]\n`);
+      writtenW141b = i;
+      await sleepIssue62(80);
+      if (i % 8 === 0) {
+        const n = (await autoDirsW141b()).length;
+        if (n > n0W141b) { duringW141b = n - n0W141b; break; }
+      }
+    }
+    const elapsedW141b = Date.now() - stormStartW141b;
+    if (!duringW141b) console.log('    W141b diag:', JSON.stringify({ elapsedW141b, n0W141b, dirs: await autoDirsW141b(), snaps: (await coreW141b.listSnapshots(cfgW141b)).map((s) => s.id + ':' + s.reason), warns: warnW141b.slice(0, 6) }));
+    check(duringW141b > 0, `W141: a continuous 80ms storm flushes during the storm (seen at ${elapsedW141b}ms, +${duringW141b})`);
+    await sleepIssue62(800);
+    const contentW141b = await readFile(patchW141b, 'utf8');
+    const hashW141b = coreW141b.sha1Hex(Buffer.from(contentW141b));
+    const capturedW141b = await waitUntil(async () => (await coreW141b.listSnapshots(cfgW141b)).some((s) => (s.files ?? []).some((f) => f.hash === hashW141b)), 4000);
+    check(capturedW141b && writtenW141b >= 8, `W141: after the storm the final patch content is captured (written=${writtenW141b})`);
+  } finally {
+    for (const d of disposersW141b.reverse()) { try { d(); } catch { /* ignore */ } }
+    await sleepIssue62(250);
+    await rm(rootW141b, { recursive: true, force: true });
+  }
+}
+
+console.log('== W141d. disposed watcher generation no longer writes snapshots ==');
+{
+  const coreW141d = await import('../lib/core.mjs');
+  const runDisposedW141d = async (doDispose, tag) => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-undo-w141d-' + tag + '-'));
+    const disposers = [];
+    try {
+      const home = join(root, 'home'), profile = join(home, 'profiles', 'web');
+      const manual = join(root, 'snaps', 'manual'), auto = join(root, 'snaps', 'auto');
+      const plug = join(root, 'plugins', 'dsh-w141d-demo');
+      await mkdir(profile, { recursive: true }); await mkdir(join(plug, 'lib'), { recursive: true });
+      await writeFile(join(home, 'settings.yaml'), 'model: w141d\n');
+      await writeFile(join(profile, 'cordis.patch.yml'), '# patch\n[]\n');
+      await writeFile(join(profile, 'package.json'), '{"name":"web","dsh":{"profile":{"bundles":[]}}}\n');
+      await writeFile(join(plug, 'package.json'), '{"name":"dsh-w141d-demo","version":"0.0.1"}\n');
+      await writeFile(join(plug, 'lib', 'index.js'), 'export const v = 1;\n');
+      const ctx = { tools: { register: () => () => { } }, systemPrompt: { section: () => () => { } }, get: () => undefined, effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d); return d; }, logger: { info: () => { }, warn: () => { } } };
+      apply(ctx, { manualDir: manual, autoDir: auto, homeDir: home, profileDir: profile, profileName: 'web', pluginDirs: [plug], consent: true, createDesktopShortcut: false, keepAuto: 20, keepPre: 10, autoCleanup: true, watchDebounceMs: 200, autoEnabled: true, bootHealthEnabled: false, scheduledSnapshotEnabled: false, upgradeGuardEnabled: false, autoSafeModeAfterFails: 0 });
+      if (doDispose) for (const d of disposers.reverse()) { try { d(); } catch { /* ignore */ } }
+      const cfg = coreW141d.buildConfig({ profileName: 'web', homeDir: home, profileDir: profile, manualDir: manual, autoDir: auto, pluginDirs: [plug] });
+      await waitUntil(async () => (await coreW141d.listSnapshots(cfg)).length >= 1, 8000);
+      await sleepIssue62(doDispose ? 300 : 1100);
+      const countBefore = (await coreW141d.listSnapshots(cfg)).length;
+      await writeFile(join(plug, 'lib', 'index.js'), 'export const v = 2;\n');
+      const grew = await waitUntil(async () => (await coreW141d.listSnapshots(cfg)).length > countBefore, 2500);
+      const countAfter = (await coreW141d.listSnapshots(cfg)).length;
+      return { grew, countBefore, countAfter };
+    } finally {
+      for (const d of disposers.reverse()) { try { d(); } catch { /* ignore */ } }
+      await sleepIssue62(250);
+      await rm(root, { recursive: true, force: true });
+    }
+  };
+  const d1 = await runDisposedW141d(true, 'disposed');
+  const d2 = await runDisposedW141d(false, 'control');
+  check(!d1.grew, `W141: after disposal the old watcher generation no longer snapshots plugin edits (${d1.countBefore} -> ${d1.countAfter})`);
+  check(d2.grew, `W141: control (not disposed) still snapshots plugin edits (${d2.countBefore} -> ${d2.countAfter})`);
+}
+
+console.log('== W142. automatic plugin discovery skips DSH runtime dependency junctions ==');
+{
+  const coreW142 = await import('../lib/core.mjs');
+  const rootW142 = await mkdtemp(join(tmpdir(), 'dsh-undo-w142-'));
+  const prevEnvW142 = process.env.DSH_PLUGIN_DIRS;
+  const linksW142 = [];
+  try {
+    delete process.env.DSH_PLUGIN_DIRS;
+    const homeW142 = join(rootW142, 'home');
+    const profileW142 = join(homeW142, 'profiles', 'web');
+    const profileNmW142 = join(profileW142, 'node_modules');
+    const sharedNmW142 = join(homeW142, 'profiles', 'node_modules');
+    const homeNmW142 = join(homeW142, 'node_modules');
+    for (const d of [profileNmW142, sharedNmW142, homeNmW142]) await mkdir(d, { recursive: true });
+    await writeFile(join(homeW142, 'settings.yaml'), 'model: w142\n');
+    const runtimeW142 = join(rootW142, 'appdata', 'npm', 'node_modules');
+    const dshPkgW142 = join(runtimeW142, '@deepseek-ai', 'dsh');
+    await mkdir(dshPkgW142, { recursive: true });
+    await writeFile(join(dshPkgW142, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }));
+    const depDirsW142 = [];
+    for (let i = 0; i < 115; i++) {
+      const dep = 'dep-' + String(i).padStart(3, '0');
+      const dd = join(dshPkgW142, 'node_modules', dep);
+      await mkdir(dd, { recursive: true });
+      await writeFile(join(dd, 'package.json'), JSON.stringify({ name: dep, version: '1.0.0' }));
+      await writeFile(join(dd, 'index.js'), 'module.exports = 1;\n');
+      depDirsW142.push(dd);
+    }
+    const linkTypeW142 = process.platform === 'win32' ? 'junction' : 'dir';
+    const makeLinkW142 = async (target, name, parent) => { const link = join(parent, name); await symlink(target, link, linkTypeW142); linksW142.push(link); };
+    for (let i = 0; i < 115; i++) await makeLinkW142(depDirsW142[i], 'dep-' + String(i).padStart(3, '0'), sharedNmW142);
+    await makeLinkW142(depDirsW142[0], 'dep-000', profileNmW142);
+    const mkPluginW142 = async (name, pkgName = name) => {
+      const dir = join(rootW142, 'plugins', name);
+      await mkdir(join(dir, 'lib'), { recursive: true });
+      await writeFile(join(dir, 'package.json'), JSON.stringify({ name: pkgName, version: '9.9.9' }));
+      await writeFile(join(dir, 'lib', 'index.js'), 'export const p = 1;\n');
+      return dir;
+    };
+    const paW142 = await mkPluginW142('dsh-issue62-w142-profile');
+    const pbW142 = await mkPluginW142('dsh-issue62-w142-shared');
+    const pcW142 = await mkPluginW142('dsh-issue62-w142-home');
+    const customW142 = await mkPluginW142('dsh-issue62-w142-custom', '@deepseek-ai/dsh-issue62-w142-custom');
+    const wsW142 = join(rootW142, 'workspace');
+    await mkdir(join(wsW142, 'plugins'), { recursive: true });
+    await writeFile(join(wsW142, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-w142-workspace', private: true }));
+    const nestedW142 = join(wsW142, 'plugins', 'dsh-issue62-w142-nested');
+    await mkdir(join(nestedW142, 'lib'), { recursive: true });
+    await writeFile(join(nestedW142, 'package.json'), JSON.stringify({ name: 'dsh-issue62-w142-nested', version: '1.0.0' }));
+    await writeFile(join(nestedW142, 'lib', 'index.js'), 'export const n = 1;\n');
+    await makeLinkW142(paW142, 'dsh-issue62-w142-profile', profileNmW142);
+    await makeLinkW142(pbW142, 'dsh-issue62-w142-shared', sharedNmW142);
+    await makeLinkW142(pcW142, 'dsh-issue62-w142-home', homeNmW142);
+    await makeLinkW142(customW142, 'dsh-issue62-w142-custom', profileNmW142);
+    await makeLinkW142(nestedW142, 'dsh-issue62-w142-nested', profileNmW142);
+    const deadW142 = join(rootW142, 'plugins', 'gone');
+    await mkdir(deadW142, { recursive: true });
+    await makeLinkW142(deadW142, 'dsh-issue62-w142-dangling', sharedNmW142);
+    await rm(deadW142, { recursive: true, force: true });
+
+    const realRootW142 = (await realpath(rootW142)).toLowerCase();
+    const underRootW142 = async (cfg) => (await coreW142.discoverPlugins(cfg)).filter((p) => {
+      const d = String(p.dir).toLowerCase();
+      return d.startsWith(rootW142.toLowerCase()) || d.startsWith(realRootW142);
+    });
+    const namesW142 = (await underRootW142({ homeDir: homeW142, profileDir: profileW142, profileName: 'web', pluginDirs: [] })).map((p) => p.name).sort();
+    const expectedW142 = ['dsh-issue62-w142-custom', 'dsh-issue62-w142-home', 'dsh-issue62-w142-nested', 'dsh-issue62-w142-profile', 'dsh-issue62-w142-shared'];
+    const leakedW142 = namesW142.filter((n) => n.startsWith('dep-'));
+    check(leakedW142.length === 0, `W142: 115 runtime dependency junctions (plus one duplicate in the profile tree) are not discovered (leaked=${leakedW142.length})`);
+    check(expectedW142.every((n) => namesW142.includes(n)) && namesW142.length === expectedW142.length, `W142: real user plugins in all three roots are kept (${namesW142.join(', ')})`);
+    check(namesW142.includes('dsh-issue62-w142-custom') && namesW142.includes('dsh-issue62-w142-nested'), 'W142: a user plugin named like @deepseek-ai/dsh-* and one inside a DSH-named workspace are not mis-filtered');
+    check(!namesW142.includes('dsh-issue62-w142-dangling'), 'W142: a dangling junction is still skipped quietly');
+    const explicitW142 = await coreW142.discoverPlugins({ homeDir: homeW142, profileDir: profileW142, profileName: 'web', pluginDirs: [depDirsW142[1], paW142] });
+    check(explicitW142.length === 2 && explicitW142[0].name === 'dep-001' && explicitW142[1].name === 'dsh-issue62-w142-profile', 'W142: explicit pluginDirs whitelist still collects exactly what the user named');
+  } finally {
+    if (prevEnvW142 === undefined) delete process.env.DSH_PLUGIN_DIRS; else process.env.DSH_PLUGIN_DIRS = prevEnvW142;
+    for (const l of linksW142.reverse()) { try { await rmdir(l); } catch { /* ignore */ } }
+    await rm(rootW142, { recursive: true, force: true });
+  }
+}
+
+console.log('== W143. plugin echo checks reuse one tree collection per flush ==');
+{
+  const coreW143 = await import('../lib/core.mjs');
+  const rootW143 = await mkdtemp(join(tmpdir(), 'dsh-undo-w143-'));
+  const disposersW143 = [];
+  const toolsW143 = new Map();
+  try {
+    const homeW143 = join(rootW143, 'home'), profileW143 = join(homeW143, 'profiles', 'web');
+    const manualW143 = join(rootW143, 'snaps', 'manual'), autoW143 = join(rootW143, 'snaps', 'auto');
+    const plugW143 = join(rootW143, 'plugins', 'dsh-w143-echo');
+    await mkdir(profileW143, { recursive: true }); await mkdir(join(plugW143, 'lib'), { recursive: true });
+    await writeFile(join(homeW143, 'settings.yaml'), 'model: w143\n');
+    await writeFile(join(profileW143, 'cordis.patch.yml'), '# patch\n[]\n');
+    await writeFile(join(profileW143, 'package.json'), '{"name":"web","dsh":{"profile":{"bundles":[]}}}\n');
+    await writeFile(join(plugW143, 'package.json'), '{"name":"dsh-w143-echo","version":"0.0.1"}\n');
+    for (let i = 0; i < 6; i++) await writeFile(join(plugW143, 'lib', 'part' + i + '.js'), 'export const v = 1;\n');
+
+    // 单测：预填的树（含一个磁盘上不存在的文件名）能被命中 → isPluginEcho 真的用了传入的缓存且键是 plugin.dir
+    const probeDirW143 = await realpath(plugW143);
+    const probeCacheW143 = new Map([[probeDirW143, { files: [{ rel: 'lib/ghost.js', hash: 'cafebabe' }] }]]);
+    const probeCfgW143 = { restoredHashes: new Map([['plugin:dsh-w143-echo/lib/ghost.js', 'cafebabe']]) };
+    const probeHitW143 = await coreW143.isPluginEcho(probeCfgW143, { name: 'dsh-w143-echo', dir: probeDirW143 }, 'ghost.js', probeCacheW143);
+    check(probeHitW143 === true && probeCacheW143.size === 1, 'W143: isPluginEcho reuses a pre-collected tree from the cache keyed by plugin.dir');
+
+    const ctxW143 = { tools: { register: (t) => { toolsW143.set(t.name, t); return () => { }; } }, systemPrompt: { section: () => () => { } }, get: () => undefined, effect: (fn) => { const d = fn(); if (typeof d === 'function') disposersW143.push(d); return d; }, logger: { info: () => { }, warn: () => { } } };
+    apply(ctxW143, { manualDir: manualW143, autoDir: autoW143, homeDir: homeW143, profileDir: profileW143, profileName: 'web', pluginDirs: [plugW143], consent: true, createDesktopShortcut: false, keepAuto: 20, keepPre: 10, autoCleanup: true, watchDebounceMs: 200, autoEnabled: true, bootHealthEnabled: false, scheduledSnapshotEnabled: false, upgradeGuardEnabled: false, autoSafeModeAfterFails: 0 });
+    const cfgW143 = coreW143.buildConfig({ profileName: 'web', homeDir: homeW143, profileDir: profileW143, manualDir: manualW143, autoDir: autoW143, pluginDirs: [plugW143] });
+    await waitUntil(async () => (await coreW143.listSnapshots(cfgW143)).length >= 1, 8000);
+    await sleepIssue62(900);
+    for (let i = 0; i < 6; i++) await writeFile(join(plugW143, 'lib', 'part' + i + '.js'), 'export const v = 2;\n');
+    const gotChangeW143 = await waitUntil(async () => (await coreW143.listSnapshots(cfgW143)).some((s) => s.reason === 'plugin-code-change'), 5000);
+    check(gotChangeW143, 'W143: editing several plugin files produces a plugin-code-change auto snapshot');
+    await sleepIssue62(500);
+    const beforeUndoW143 = (await coreW143.listSnapshots(cfgW143)).length;
+    const undoOutW143 = await toolsW143.get('undo_restore').execute({ mode: 'undo' }, {});
+    check(String(undoOutW143).includes('Restored snapshot'), 'W143: undo_restore runs in the multi-file plugin fixture');
+    await sleepIssue62(1000);
+    const afterUndoW143 = (await coreW143.listSnapshots(cfgW143)).length;
+    check(afterUndoW143 === beforeUndoW143 + 1, `W143: echo writes from restoring the multi-file plugin add only the pre-restore snapshot (${beforeUndoW143} -> ${afterUndoW143})`);
+    await writeFile(join(plugW143, 'lib', 'part0.js'), 'export const v = 3;\n');
+    const grewAfterRestoreW143 = await waitUntil(async () => (await coreW143.listSnapshots(cfgW143)).length > afterUndoW143, 5000);
+    check(grewAfterRestoreW143, 'W143: a real plugin change after the echo restore still produces an auto snapshot');
+    const idxTextW143 = await readFile(fileURLToPath(new URL('../lib/index.js', import.meta.url)), 'utf8');
+    const cachePosW143 = idxTextW143.indexOf('const echoTreeCache = new Map()');
+    const flushSliceW143 = idxTextW143.slice(cachePosW143, idxTextW143.indexOf('if (configNames.length === 0', cachePosW143));
+    check(cachePosW143 >= 0 && flushSliceW143.includes('isPluginEcho(cfg, plugin, ev.file, echoTreeCache)'), 'W143: the flush loop passes its per-flush echo tree cache into isPluginEcho');
+  } finally {
+    for (const d of disposersW143.reverse()) { try { d(); } catch { /* ignore */ } }
+    await sleepIssue62(250);
+    await rm(rootW143, { recursive: true, force: true });
+  }
+}
+
 console.log(`\n== RESULT: ${pass} passed, ${fail} failed ==`);
 process.exit(fail > 0 ? 1 : 0);

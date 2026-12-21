@@ -7,7 +7,7 @@
 process.env.DSH_ROOT = process.env.DSH_ROOT ?? process.env.USERPROFILE ?? process.env.HOME ?? '';
 // 测试固定英文输出（V0.3.9 R7）：host 端随 DSH_UNDO_LANG 本地化，断言基于英文文案。
 process.env.DSH_UNDO_LANG = 'en';
-import { mkdtemp, writeFile, readFile, mkdir, rm as rmRaw } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, mkdir, readdir, rm as rmRaw } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -131,6 +131,82 @@ check((await readFile(join(profile, 'router-global.mjs'), 'utf8')).includes('rou
 await sleep(1500);
 const pcAfter = await profileCodeCount();
 check(pcAfter === pcMid, `no auto snapshot from the restore itself (${pcMid} -> ${pcAfter})`);
+
+
+// ── issue #62 / W141：慢快照期间的第二次修改不叠拍 ───────────────────────────
+console.log('== 7. W141: slow snapshots are serialized (issue #62) ==');
+{
+  const { createHash } = await import('node:crypto');
+  const rootW141 = await mkdtemp(join(tmpdir(), 'dsh-undo-e2e-w141-'));
+  const homeW141 = join(rootW141, 'home'), profileW141 = join(homeW141, 'profiles', 'web');
+  const manualW141 = join(rootW141, 'snaps', 'manual'), autoW141 = join(rootW141, 'snaps', 'auto');
+  const patchW141 = join(profileW141, 'cordis.patch.yml'), plugW141 = join(rootW141, 'plugins', 'dsh-e2e-w141-bigplug');
+  await mkdir(profileW141, { recursive: true }); await mkdir(join(plugW141, 'lib'), { recursive: true });
+  await writeFile(join(homeW141, 'settings.yaml'), 'model: w141\n');
+  await writeFile(patchW141, '# patch v0\n[]\n');
+  await writeFile(join(profileW141, 'package.json'), '{"name":"web","dsh":{"profile":{"bundles":[]}}}\n');
+  await writeFile(join(plugW141, 'package.json'), '{"name":"dsh-e2e-w141-bigplug","version":"0.0.1"}\n');
+  const padW141 = 'x'.repeat(360);
+  for (let d = 0; d < 40; d++) {
+    const dd = join(plugW141, 'lib', 'd' + String(d).padStart(2, '0'));
+    await mkdir(dd, { recursive: true });
+    for (let i = 0; i < 50; i++) await writeFile(join(dd, `f${i}.js`), `export const n = ${d * 1000 + i}; // ${padW141}\n`);
+  }
+  const ctxW141 = { tools: { register: () => () => { } }, systemPrompt: { section: () => () => { } }, get: () => undefined, effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: (...a) => console.warn('[warn]', ...a) } };
+  apply(ctxW141, { manualDir: manualW141, autoDir: autoW141, homeDir: homeW141, profileDir: profileW141, profileName: 'web', pluginDirs: [plugW141], consent: true, createDesktopShortcut: false, keepAuto: 20, keepPre: 10, autoCleanup: true, watchDebounceMs: 200, autoEnabled: true, bootHealthEnabled: false, scheduledSnapshotEnabled: false, upgradeGuardEnabled: false, autoSafeModeAfterFails: 0 });
+  const baselineOkW141 = await (async () => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < 30000) {
+      try { for (const n of await readdir(autoW141)) { try { await readFile(join(autoW141, n, 'manifest.json'), 'utf8'); return true; } catch { /* manifest not yet */ } } } catch { /* autoDir not yet */ }
+      await sleep(50);
+    }
+    return false;
+  })();
+  await sleep(1500);
+  const baseNamesW141 = new Set(await readdir(autoW141));
+  const pollT0W141 = Date.now();
+  const seenW141 = new Map();
+  let pollingW141 = true;
+  const pollW141 = (async () => {
+    while (pollingW141) {
+      let names = [];
+      try { names = await readdir(autoW141); } catch { /* ignore */ }
+      for (const name of names) {
+        if (baseNamesW141.has(name)) continue;
+        if (!seenW141.has(name)) seenW141.set(name, { firstSeen: Date.now() - pollT0W141, manifestSeen: null });
+        const rec = seenW141.get(name);
+        if (rec.manifestSeen === null) { try { await readFile(join(autoW141, name, 'manifest.json'), 'utf8'); rec.manifestSeen = Date.now() - pollT0W141; } catch { /* not yet */ } }
+      }
+      await sleep(12);
+    }
+  })();
+  await writeFile(patchW141, '# patch v1\n[]\n');
+  let firstDirW141 = false;
+  for (let k = 0; k < 500 && !firstDirW141; k++) { await sleep(10); firstDirW141 = seenW141.size >= 1; }
+  const firstRecW141 = [...seenW141.values()].sort((a, b) => a.firstSeen - b.firstSeen)[0];
+  let wroteSecondW141 = false;
+  if (firstDirW141 && firstRecW141 && firstRecW141.manifestSeen === null) { await writeFile(patchW141, '# patch v2\n[]\n'); wroteSecondW141 = true; }
+  const twoW141 = await (async () => { const t0 = Date.now(); while (Date.now() - t0 < 25000) { if ([...seenW141.values()].filter((v) => v.manifestSeen !== null).length >= 2) return true; await sleep(25); } return false; })();
+  await sleep(500);
+  pollingW141 = false;
+  await pollW141;
+  const recsW141 = [...seenW141.values()].sort((a, b) => a.firstSeen - b.firstSeen);
+  check(baselineOkW141 && firstDirW141 && wroteSecondW141, 'W141: second patch written while the first slow snapshot was still running');
+  check(twoW141 && recsW141.length >= 2 && recsW141[1].manifestSeen !== null && recsW141[1].firstSeen >= recsW141[0].manifestSeen,
+    `W141: the next slow snapshot starts only after the first manifest is written (dir1 +${recsW141[0]?.firstSeen}ms manifest1 +${recsW141[0]?.manifestSeen}ms, dir2 +${recsW141[1]?.firstSeen}ms manifest2 +${recsW141[1]?.manifestSeen}ms)`);
+  const hashV2W141 = createHash('sha1').update(Buffer.from('# patch v2\n[]\n')).digest('hex');
+  let capturedW141 = false;
+  const tCapW141 = Date.now();
+  while (Date.now() - tCapW141 < 4000 && !capturedW141) {
+    for (const n of await readdir(autoW141).catch(() => [])) {
+      try { const m = JSON.parse(await readFile(join(autoW141, n, 'manifest.json'), 'utf8')); if ((m.files ?? []).some((f) => f.hash === hashV2W141)) { capturedW141 = true; break; } } catch { /* not this one */ }
+    }
+    if (!capturedW141) await sleep(50);
+  }
+  check(capturedW141, 'W141: the serialized follow-up flush captures the latest patch content');
+  await sleep(300);
+  await rm(rootW141, { recursive: true, force: true });
+}
 
 await rm(root, { recursive: true, force: true });
 console.log(`\n== RESULT: ${pass} passed, ${fail} failed ==`);
