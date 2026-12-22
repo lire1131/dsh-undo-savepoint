@@ -5,6 +5,9 @@ process.env.DSH_ROOT = process.env.DSH_ROOT ?? process.env.USERPROFILE ?? proces
 process.env.DSH_UNDO_LANG = 'en';
 // 测试不碰真实桌面：DSH_UNDO_NO_DESKTOP=1 让 apply() 启动时的桌面快捷方式功能跳过。
 process.env.DSH_UNDO_NO_DESKTOP = '1';
+// 自动化测试不弹首次挂载确认：TTY 下 promptConsent 会等 30 秒，baseline 与条件等待都会超时。
+// DSH_UNDO_NO_CONSENT=1 是 lib/core.mjs promptConsent 提供的自动化逃生门；W31 的 consent 专项测试自己保存、清除并恢复该变量。
+process.env.DSH_UNDO_NO_CONSENT = '1';
 import { mkdtemp, writeFile, readFile, mkdir, rm as rmRaw, readdir, chmod, symlink, rmdir, realpath } from 'node:fs/promises';
 import { rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -61,9 +64,54 @@ const ctx = {
   logger: { info: () => { }, warn: (...a) => console.warn('[warn]', ...a) },
   webServer: { register: (r) => { hostRoute = r.handler; return () => { }; } },
 };
+// apply() 的启动流程是异步 IIFE，baseline 快照是它最后一步。断言启动期状态（挂载
+// 自愈、重复挂载去重、崩溃横幅、boot-state）之前必须等它真正落地：固定 sleep 在
+// 慢机器上是拿时序赌运气（2026-09-15 实测 prune 与 self-heal 因此常年假红）。
+// 2026-12-22：快照目录 id 是 YYYYMMDD-HHMMSS-xxxx，与 core.mjs 的 SNAP_ID_RE 一致。旧正则 /^\d{14}-[0-9a-f]{4}$/ 永远匹配不到真实目录，等待只会拖满超时后返回 false。
+// before 供同一 autoDir 的后续 apply 使用：只认这次新生成的 baseline，不把上一代已有目录当成本次已就绪。
+const waitBaseline = async (autoDir, ms = 15000, before = null) => {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    try {
+      for (const e of await readdir(autoDir)) {
+        if (!/^\d{8}-\d{6}-[0-9a-f]{4}$/.test(e)) continue;
+        if (before && before.has(e)) continue;
+        try { await readFile(join(autoDir, e, 'manifest.json'), 'utf8'); return true; } catch { /* 目录已建、清单未落 */ }
+      }
+    } catch { /* autoDir 尚未创建 */ }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+};
+// 轮询直到条件成立：启动期会改文件的断言一律用它，别再用固定 sleep。
+const waitUntil = async (fn, ms = 8000) => {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    try { if (await fn()) return true; } catch { /* 条件还不成立 */ }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+};
+
+// issue #62 测试只读夹具自己的 autoDir。listSnapshots(cfg) 还会遍历共享的 LEGACY_ROOT，
+// 整套 smoke 一起跑时会把别的用例的快照算进来，不能用来等本夹具的 baseline 或计数。
+const listOwnAutoIssue62 = async (autoDir) => {
+  const out = [];
+  let names;
+  try { names = await readdir(autoDir); } catch { return out; }
+  for (const n of names) {
+    if (!/^\d{8}-\d{6}-[0-9a-f]{4}$/.test(n)) continue;
+    try {
+      const m = JSON.parse(await readFile(join(autoDir, n, 'manifest.json'), 'utf8'));
+      out.push({ id: n, ...m });
+    } catch { /* 目录已建，清单可能还在写 */ }
+  }
+  return out;
+};
+
 apply(ctx, { manualDir: join(snapDir, 'manual'), autoDir: join(snapDir, 'auto'), homeDir: home, profileDir: profile, watch: false, keepAuto: 2, pluginDirs: [] });
 // let the async baseline snapshot land before we start asserting
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snapDir, 'auto'), 15000);
 
 let pass = 0, fail = 0;
 const check = (cond, label) => { if (cond) { pass++; console.log('  ok  -', label); } else { fail++; console.error('  FAIL -', label); } };
@@ -82,31 +130,6 @@ const cur = async (f) => readFile(join(profile, f), 'utf8');
 const set = async (f, v) => writeFile(join(profile, f), v);
 // Windows 上 fs.rm 偶发 ENOTEMPTY（杀软/索引器短暂占用目录句柄），清理时重试几次
 const cleanup = async (dir) => rm(dir, { recursive: true, force: true });
-// apply() 的启动流程是异步 IIFE，baseline 快照是它最后一步。断言启动期状态（挂载
-// 自愈、重复挂载去重、崩溃横幅、boot-state）之前必须等它真正落地：固定 sleep 在
-// 慢机器上是拿时序赌运气（2026-09-15 实测 prune 与 self-heal 因此常年假红）。
-const waitBaseline = async (autoDir, ms = 8000) => {
-  const t0 = Date.now();
-  while (Date.now() - t0 < ms) {
-    try {
-      for (const e of await readdir(autoDir)) {
-        if (!/^\d{14}-[0-9a-f]{4}$/.test(e)) continue;
-        try { await readFile(join(autoDir, e, 'manifest.json'), 'utf8'); return true; } catch { /* 目录已建、清单未落 */ }
-      }
-    } catch { /* autoDir 尚未创建 */ }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return false;
-};
-// 轮询直到条件成立：启动期会改文件的断言一律用它，别再用固定 sleep。
-const waitUntil = async (fn, ms = 8000) => {
-  const t0 = Date.now();
-  while (Date.now() - t0 < ms) {
-    try { if (await fn()) return true; } catch { /* 条件还不成立 */ }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return false;
-};
 
 console.log('== 1. snapshot & list ==');
 let out = await run('undo_snapshot', { reason: 'known-good' });
@@ -210,7 +233,7 @@ const ctx2 = {
   logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx2, { manualDir: join(snap2, 'manual'), autoDir: join(snap2, 'auto'), homeDir: home2, profileDir: profile2, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap2, 'auto'), 15000);
 const run2 = async (name, args) => (await tools2.get(name).execute(args, {}));
 await run2('undo_snapshot', { reason: 'dup-a' });
 await run2('undo_snapshot', { reason: 'dup-b' });
@@ -236,7 +259,7 @@ const ctx3 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx3, { manualDir: join(snap3, 'manual'), autoDir: join(snap3, 'auto'), homeDir: home3, profileDir: profile3, watch: false, keepAuto: 2, keepPre: 1, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap3, 'auto'), 15000);
 const run3 = async (name, args) => (await tools3.get(name).execute(args, {}));
 const set3 = async (v) => writeFile(join(profile3, 'package.json'), v);
 // two real change+undo cycles -> two pre-restore snapshots
@@ -267,7 +290,7 @@ const ctx4 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx4, { manualDir: join(snap4, 'manual'), autoDir: join(snap4, 'auto'), homeDir: home4, profileDir: profile4, watch: false, keepAuto: 1, keepPre: 1, autoCleanup: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap4, 'auto'), 15000);
 const run4 = async (name, args) => (await tools4.get(name).execute(args, {}));
 const set4 = async (v) => writeFile(join(profile4, 'package.json'), v);
 await set4('{"name":"test","v":2}\n');
@@ -294,7 +317,8 @@ const ctx5 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx5, { manualDir: join(snap5, 'manual'), autoDir: join(snap5, 'auto'), homeDir: home5, profileDir: profile5, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap5, 'auto'), 15000);
+await waitUntil(async () => { try { return JSON.parse(await readFile(join(snap5, 'auto', 'boot-state.json'), 'utf8')).pid === process.pid; } catch { return false; } }, 15000);
 const run5 = async (name, args) => (await tools5.get(name).execute(args, {}));
 out = await run5('undo_list', {});
 check(out.includes('did not finish starting'), 'boot alert shown in undo_list after simulated crash');
@@ -316,7 +340,7 @@ const ctx6 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx6, { manualDir: join(snap6, 'manual'), autoDir: join(snap6, 'auto'), homeDir: home6, profileDir: profile6, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap6, 'auto'), 15000);
 const run6 = async (name, args) => (await tools6.get(name).execute(args, {}));
 const set6 = async (v) => writeFile(join(profile6, 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dsh: { profile: { bundles: ['dsh-undo-savepoint'] } }, v }));
 await run6('undo_snapshot', { reason: 's1' });
@@ -342,7 +366,7 @@ const ctx7 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx7, { manualDir: join(snap7, 'manual'), autoDir: join(snap7, 'auto'), homeDir: home7, profileDir: profile7, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap7, 'auto'), 15000);
 const run7 = async (name, args) => (await tools7.get(name).execute(args, {}));
 const set7 = async (v) => writeFile(join(profile7, 'package.json'), v);
 await run7('undo_snapshot', { reason: 's1' });
@@ -384,7 +408,7 @@ const ctx8 = {
 // 这一段要断言「只收显式白名单里的 1 个插件」，白名单里不能混进顶部的隔离目录
 delete process.env.DSH_PLUGIN_DIRS;
 apply(ctx8, { manualDir: join(snap8, 'manual'), autoDir: join(snap8, 'auto'), homeDir: home8, profileDir: profile8, watch: false, pluginDirs: [plugin8] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap8, 'auto'), 15000);
 const run8 = async (name, args) => (await tools8.get(name).execute(args, {}));
 const blobDir8 = join(snap8, 'blobs');
 await run8('undo_snapshot', { reason: 'plugin-v1' });
@@ -475,7 +499,7 @@ const ctx10 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx10, { manualDir: join(snap10, 'manual'), autoDir: join(snap10, 'auto'), homeDir: home10, profileDir: profile10, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap10, 'auto'), 15000);
 const run10 = async (name, args) => (await tools10.get(name).execute(args, {}));
 let out10 = await run10('undo_safe_mode', { action: 'on' });
 console.log('   ', out10.split('\n')[0]);
@@ -505,10 +529,14 @@ const root11 = await mkdtemp(join(tmpdir(), 'dsh-undo-test11-'));
 const home11 = join(root11, 'home'), profile11 = join(root11, 'profile'), snap11 = join(root11, 'snaps');
 await mkdir(home11, { recursive: true }); await mkdir(profile11, { recursive: true });
 await writeFile(join(home11, 'settings.yaml'), 'model: x\n');
+// 可解析 bundle 由夹具自己提供：临时 profile 的 node_modules 里有最小包，清室副本没装仓库依赖时也成立。
+await mkdir(join(profile11, 'node_modules', '@deepseek-ai', 'dsh-tools'), { recursive: true });
+await writeFile(join(profile11, 'node_modules', '@deepseek-ai', 'dsh-tools', 'package.json'), '{"name":"@deepseek-ai/dsh-tools","version":"0.0.0-fixture","main":"index.js"}\n');
+await writeFile(join(profile11, 'node_modules', '@deepseek-ai', 'dsh-tools', 'index.js'), 'module.exports = {};\n');
 // patch 引用：一个本机解析不到的插件 + 一个本地文件（不应被探测）
 await writeFile(join(profile11, 'cordis.patch.yml'), '# patch\n- insert:\n    - id: ghost\n      name: dsh-ghost-plugin-xyz\n    - id: rg\n      name: \'./router-global.mjs\'\n');
 await writeFile(join(profile11, 'router-global.mjs'), 'export const a = 1;\n');
-// bundles 引用：一个必然可解析的包（CI 装了 dsh-tools，本地是插件依赖）+ 一个不存在的
+// bundles 引用：一个由夹具自己提供的可解析包 + 一个不存在的。
 await writeFile(join(profile11, 'package.json'), JSON.stringify({ name: 'test', dsh: { profile: { bundles: ['@deepseek-ai/dsh-tools', 'dsh-ghost-bundle-xyz'] } } }));
 const tools11 = new Map();
 const ctx11 = {
@@ -517,7 +545,7 @@ const ctx11 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx11, { manualDir: join(snap11, 'manual'), autoDir: join(snap11, 'auto'), homeDir: home11, profileDir: profile11, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap11, 'auto'), 15000);
 const run11 = async (name, args) => (await tools11.get(name).execute(args, {}));
 const set11 = async (v) => writeFile(join(profile11, 'package.json'), v);
 await run11('undo_snapshot', { reason: 's1' });
@@ -553,7 +581,7 @@ const ctx12 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx12, { manualDir: join(snap12, 'manual'), autoDir: join(snap12, 'auto'), homeDir: home12, profileDir: profile12, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap12, 'auto'), 15000);
 const run12 = async (name, args) => (await tools12.get(name).execute(args, {}));
 const vaultDir12 = join(snap12, 'auto', 'env-vault');
 // 1) 快照内是脱敏版、vault 有真实值
@@ -627,7 +655,7 @@ console.log('== W37. #41 triple guard: vault ingest + restore refusal + post-wri
     effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
   };
   apply(ctx37, { manualDir: manual37, autoDir: join(snap37, 'auto'), homeDir: home37, profileDir: profile37, watch: false, pluginDirs: [] });
-  await new Promise((r) => setTimeout(r, 300));
+  await waitBaseline(join(snap37, 'auto'), 15000);
   const run37 = async (name, args) => (await tools37.get(name).execute(args, {}));
   const newest37 = async () => (await readdir(manual37)).filter((d) => d !== '.booting').sort().pop();
   const manifest37 = async (d) => JSON.parse(await readFile(join(manual37, d, 'manifest.json'), 'utf8'));
@@ -718,7 +746,7 @@ const ctx13 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx13, { manualDir: join(snap13, 'manual'), autoDir: join(snap13, 'auto'), homeDir: home13, profileDir: profile13, watch: false, pluginDirs: [], sensitiveMode: 'keep' });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap13, 'auto'), 15000);
 const run13 = async (name, args) => (await tools13.get(name).execute(args, {}));
 await run13('undo_snapshot', { reason: 's1' });
 const m13dir = (await readdir(join(snap13, 'manual'))).find((d) => d !== '.booting');
@@ -785,7 +813,7 @@ const ctx15 = {
 };
 apply(ctx15, { manualDir: join(snap15, 'manual'), autoDir: join(snap15, 'auto'), homeDir: home15, profileDir: profile15, pluginDirs: [] });
 process.argv = savedArgv;
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap15, 'auto'), 15000);
 const run15 = async (name, args) => (await tools15.get(name).execute(args, {}));
 await run15('undo_snapshot', { reason: 's1' });
 const m15dir = (await readdir(join(snap15, 'manual'))).find((d) => d !== '.booting');
@@ -807,7 +835,7 @@ const ctx16 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx16, { manualDir: join(snap16, 'manual'), autoDir: join(snap16, 'auto'), homeDir: home16, profileDir: join(root16, 'profiles', 'work'), pluginDirs: [], profileName: 'work' });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap16, 'auto'), 15000);
 const run16 = async (name, args) => (await tools16.get(name).execute(args, {}));
 await run16('undo_snapshot', { reason: 's1' });
 const m16dir = (await readdir(join(snap16, 'manual'))).find((d) => d !== '.booting');
@@ -832,7 +860,7 @@ const ctx17 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx17, { manualDir: join(snap17, 'manual'), autoDir: join(snap17, 'auto'), homeDir: home17, profileDir: profile17, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap17, 'auto'), 15000);
 const run17 = async (name, args) => (await tools17.get(name).execute(args, {}));
 const set17 = async (v) => writeFile(join(profile17, 'package.json'), v);
 await run17('undo_snapshot', { reason: 's1' });
@@ -855,8 +883,9 @@ const ctx17b = {
   get: (key) => (key === 'session' ? closedStore : undefined),
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
+const before17bWait = new Set(await readdir(join(snap17, 'auto')));
 apply(ctx17b, { manualDir: join(snap17, 'manual'), autoDir: join(snap17, 'auto'), homeDir: home17, profileDir: profile17, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap17, 'auto'), 15000, before17bWait);
 const run17b = async (name, args) => (await tools17b.get(name).execute(args, {}));
 out = await run17b('undo_restore', { mode: 'undo' });
 console.log('   ', out.split('\n')[0]);
@@ -880,7 +909,7 @@ const ctx18 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx18, { manualDir: join(snap18, 'manual'), autoDir: join(snap18, 'auto'), homeDir: home18, profileDir: profile18, profileName: 'web', watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap18, 'auto'), 15000);
 const run18 = async (name, args) => (await tools18.get(name).execute(args, {}));
 await run18('undo_snapshot', { reason: 'lock-v1' });
 const m18dir = (await readdir(join(snap18, 'manual'))).find((d) => !d.startsWith('.'));
@@ -970,7 +999,7 @@ const ctx19 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx19, { manualDir: join(snap19, 'manual'), autoDir: join(snap19, 'auto'), homeDir: home19, profileDir: profile19, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap19, 'auto'), 15000);
 const run19 = async (name, args) => (await tools19.get(name).execute(args, {}));
 await run19('undo_snapshot', { reason: 'tiny' });
 const m19dir = (await readdir(join(snap19, 'manual'))).find((d) => !d.startsWith('.'));
@@ -993,7 +1022,7 @@ const ctx20 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx20, { manualDir: join(snap20, 'manual'), autoDir: join(snap20, 'auto'), homeDir: home20, profileDir: profile20, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap20, 'auto'), 15000);
 const run20 = async (name, args) => (await tools20.get(name).execute(args, {}));
 let out20 = await run20('undo_safe_mode', { action: 'on' });
 console.log('   ', out20.split('\n')[0]);
@@ -1022,7 +1051,7 @@ const ctx21 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx21, { manualDir: join(snap21, 'manual'), autoDir: join(snap21, 'auto'), homeDir: home21, profileDir: profile21, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap21, 'auto'), 15000);
 const run21 = async (name, args) => (await tools21.get(name).execute(args, {}));
 let out21 = await run21('undo_safe_mode', { action: 'on' });
 check(out21.includes('Safe mode ON'), 'fresh home: safe mode entered (autoDir created on demand)');
@@ -1047,7 +1076,7 @@ const ctx22 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx22, { manualDir: join(snap22, 'manual'), autoDir: join(snap22, 'auto'), homeDir: home22, profileDir: profile22, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap22, 'auto'), 15000);
 const run22 = async (name, args) => (await tools22.get(name).execute(args, {}));
 let out22 = await run22('undo_safe_mode', { action: 'on' });
 check(out22.includes('Safe mode ON'), 'dual-level: safe mode entered');
@@ -1074,7 +1103,7 @@ const ctx22b = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx22b, { manualDir: join(snap22b, 'manual'), autoDir: join(snap22b, 'auto'), homeDir: home22b, profileDir: profile22b, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap22b, 'auto'), 15000);
 const run22b = async (name, args) => (await tools22b.get(name).execute(args, {}));
 await run22b('undo_safe_mode', { action: 'on' });
 // 模拟"换机/家目录迁移"：同一快照仓库，home 指向另一个目录 → 指纹必然不同
@@ -1084,8 +1113,9 @@ const ctx22b2 = {
   systemPrompt: { section: () => () => { } }, get: () => undefined,
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
+const before22b2Wait = new Set(await readdir(join(snap22b, 'auto')));
 apply(ctx22b2, { manualDir: join(snap22b, 'manual'), autoDir: join(snap22b, 'auto'), homeDir: home22b2, profileDir: profile22b, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap22b, 'auto'), 15000, before22b2Wait);
 const run22b2 = async (name, args) => (await tools22b2.get(name).execute(args, {}));
 let out22b = await run22b2('undo_safe_mode', { action: 'status' });
 check(out22b.includes('OFF'), 'status treats mismatched home as OFF (stale)');
@@ -1106,7 +1136,7 @@ const ctx22c = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx22c, { manualDir: join(snap22c, 'manual'), autoDir: join(snap22c, 'auto'), homeDir: home22c, profileDir: profile22c, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap22c, 'auto'), 15000);
 const run22c = async (name, args) => (await tools22c.get(name).execute(args, {}));
 await run22c('undo_safe_mode', { action: 'on' });
 // 模拟 profile 初始化竞态（H1）：安全模式激活中，patch 被模板覆盖，undo 挂载丢失
@@ -1141,7 +1171,7 @@ const ctx23 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx23, { manualDir: join(snap23, 'manual'), autoDir: join(snap23, 'auto'), homeDir: home23, profileDir: profile23, watch: false, pluginDirs: [plugin23] });
-await new Promise((r) => setTimeout(r, 400));
+await waitBaseline(join(snap23, 'auto'), 15000);
 const run23 = async (name, args) => (await tools23.get(name).execute(args, {}));
 await run23('undo_snapshot', { reason: 'big-plugin' });
 const m23dir = (await readdir(join(snap23, 'manual'))).find((d) => !d.startsWith('.'));
@@ -1209,7 +1239,7 @@ const ctx25 = {
   logger: { info: () => { }, warn: (...a) => warns25.push(a.join(' ')) },
 };
 apply(ctx25, { manualDir: join(snap25, 'manual'), autoDir: join(snap25, 'auto'), homeDir: home25, profileDir: profile25, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap25, 'auto'), 15000);
 check(warns25.some((w) => w.includes('already registered')), 'duplicate tool registration warns + skips (startup survives)');
 check((await tools25.get('undo_snapshot').execute()).includes('pre-registered'), 'first mount wins; duplicate not overwritten');
 check(tools25.has('undo_list') && tools25.has('undo_restore'), 'other tools still registered');
@@ -1222,8 +1252,9 @@ const ctx25b = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); },
   logger: { info: () => { }, warn: (...a) => warns25b.push(a.join(' ')) },
 };
+const before25bWait = new Set(await readdir(join(snap25, 'auto')));
 apply(ctx25b, { manualDir: join(snap25, 'manual'), autoDir: join(snap25, 'auto'), homeDir: home25, profileDir: profile25, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap25, 'auto'), 15000, before25bWait);
 check(warns25b.some((w) => w.includes('degraded')), 'generic register error degrades with warning (safeEffect lid)');
 await cleanup(root25);
 
@@ -1247,7 +1278,7 @@ const ctx26 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx26, { manualDir: join(snap26, 'manual'), autoDir: join(snap26, 'auto'), homeDir: home26, profileDir: profile26, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap26, 'auto'), 15000);
 const run26 = async (name, args) => (await tools26.get(name).execute(args, {}));
 let out26 = await run26('undo_safe_mode', { action: 'on' });
 console.log('   ', out26.split('\n')[0]);
@@ -1284,7 +1315,7 @@ const ctx27 = {
   effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
 };
 apply(ctx27, { manualDir: join(snap27, 'manual'), autoDir: join(snap27, 'auto'), homeDir: home27, profileDir: profile27, watch: false, pluginDirs: [] });
-await new Promise((r) => setTimeout(r, 300));
+await waitBaseline(join(snap27, 'auto'), 15000);
 const run27 = async (name, args) => (await tools27.get(name).execute(args, {}));
 const out27 = await run27('undo_safe_mode', { action: 'on' });
 check(out27.includes('could not be parsed'), 'P1: corrupt package.json -> refuse with clear error');
@@ -3179,7 +3210,7 @@ await rm(root, { recursive: true, force: true });
         logger: { info: () => { }, warn: () => { } },
       };
       apply(w47ctx, { manualDir: w47manual, autoDir: w47auto, homeDir: w47home2, pluginDirs: [], watch: false });
-      await new Promise((r) => setTimeout(r, 300));
+      await waitBaseline(w47auto, 15000);
       const w47snap = await w47tools.get('undo_snapshot').execute({ reason: 'w47' }, {});
       const w47id = (await readdir(w47manual)).find((d) => d !== '.booting');
       const w47m = JSON.parse(await readFile(join(w47manual, w47id, 'manifest.json'), 'utf8'));
@@ -3283,7 +3314,7 @@ await rm(root, { recursive: true, force: true });
       manualDir: join(w44root, 'snap', 'manual'), autoDir: join(w44root, 'snap', 'auto'),
       homeDir: scanHome, profileDir: join(w44root, 'profile'), watch: false, pluginDirs: [],
     });
-    await new Promise((r) => setTimeout(r, 400));
+    await waitBaseline(join(w44root, 'snap', 'auto'), 15000);
     const scan44a = await tools44.get('undo_scan').execute({}, {});
     check(new RegExp('ok\\s+.*sess-v4-twoframe[\\\\/]session\\.v4\\.jsonl\\.zstd \\(3 events, 2 frames\\)').test(scan44a),
       'W44: 合规两帧 v4 报 ok，事件帧计数正确');
@@ -4699,7 +4730,7 @@ console.log('== W49. #39 expanded redaction list + .yml routing + guard two + cl
     effect: (fn) => { const d = fn(); return d ?? (() => { }); }, logger: { info: () => { }, warn: () => { } },
   };
   apply(ctx49, { manualDir: join(snap49, 'manual'), autoDir: join(snap49, 'auto'), homeDir: home49, profileDir: profile49, watch: false, pluginDirs: [] });
-  await new Promise((r) => setTimeout(r, 300));
+  await waitBaseline(join(snap49, 'auto'), 15000);
   const run49 = async (name, args) => (await tools49.get(name).execute(args, {}));
   const vault49 = join(snap49, 'auto', 'env-vault');
   const dirByReason49 = async (reason) => {
@@ -6177,7 +6208,7 @@ if (!hasZstd) {
     logger: { info: () => { }, warn: () => { } },
   };
   apply(ctxW117, { manualDir: join(snapW117, 'manual'), autoDir: join(snapW117, 'auto'), homeDir: homeW117, profileDir: profileW117, watch: false, pluginDirs: [] });
-  await new Promise((r) => setTimeout(r, 300));
+  await waitBaseline(join(snapW117, 'auto'), 15000);
   const runW117 = async (name, args) => (await toolsW117.get(name).execute(args, {}));
   const manualCountW117 = async () => { try { return (await readdir(join(snapW117, 'manual'))).filter((d) => d !== '.booting').length; } catch { return 0; } };
 
@@ -6204,8 +6235,9 @@ if (!hasZstd) {
     effect: (fn) => { const d = fn(); return d ?? (() => { }); },
     logger: { info: () => { }, warn: () => { } },
   };
+  const beforeIdleW117Wait = new Set(await readdir(join(snapW117, 'auto')));
   apply(ctxIdleW117, { manualDir: join(snapW117, 'manual'), autoDir: join(snapW117, 'auto'), homeDir: homeW117, profileDir: profileW117, watch: false, pluginDirs: [] });
-  await new Promise((r) => setTimeout(r, 300));
+  await waitBaseline(join(snapW117, 'auto'), 15000, beforeIdleW117Wait);
   const runIdleW117 = async (name, args) => (await toolsIdleW117.get(name).execute(args, {}));
 
   // 断言 3：无会话时照常执行
@@ -6259,7 +6291,7 @@ if (!hasZstd) {
     logger: { info: () => { }, warn: () => { } },
   };
   apply(ctxW126, { manualDir: join(snapW126, 'manual'), autoDir: join(snapW126, 'auto'), homeDir: homeW126, profileDir: profileW126, watch: false, pluginDirs: [] });
-  await new Promise((r) => setTimeout(r, 300));
+  await waitBaseline(join(snapW126, 'auto'), 15000);
   const runW126 = async (name, args) => (await toolsW126.get(name).execute(args, {}));
   const manualCountW126 = async () => { try { return (await readdir(join(snapW126, 'manual'))).filter((d) => d !== '.booting').length; } catch { return 0; } };
 
@@ -7212,24 +7244,39 @@ console.log('== W137. watcher echo check keeps home and profile patch events apa
     };
     apply(ctxW137, { manualDir: manualW137, autoDir: autoW137, homeDir: homeW137, profileDir: profileW137, profileName: 'web', pluginDirs: [], consent: true, createDesktopShortcut: false, watchDebounceMs: 200, autoEnabled: true, bootHealthEnabled: false, scheduledSnapshotEnabled: false });
     const cfgW137 = coreW137.buildConfig({ profileName: 'web', homeDir: homeW137, profileDir: profileW137, manualDir: manualW137, autoDir: autoW137, pluginDirs: [] });
-    await waitUntil(async () => (await coreW137.listSnapshots(cfgW137)).length >= 1, 5000);
-    await new Promise((r) => setTimeout(r, 350)); // 等启动异步流程对 baseline 的 prune 收尾
-    const n0W137 = (await coreW137.listSnapshots(cfgW137)).length;
+    // 只读自己的 autoW137；listSnapshots(cfg) 会把共享遗留根算进来，清室整跑时还可能晚到 baseline。
+    const autoDirsW137 = async () => (await readdir(autoW137)).filter((n) => /^\d{8}-\d{6}-[0-9a-f]{4}$/.test(n));
+    await waitUntil(async () => (await listOwnAutoIssue62(autoW137)).length >= 1, 30000);
+    // 等启动异步流程对 baseline 的 prune 收尾：只数自己的快照目录，连续 400ms 不变就继续。
+    const waitAutoQuietW137 = async (quietMs = 400, ms = 15000) => {
+      const t0 = Date.now();
+      let last = -1, lastChange = Date.now();
+      while (Date.now() - t0 < ms) {
+        const n = (await autoDirsW137()).length;
+        if (n !== last) { last = n; lastChange = Date.now(); }
+        else if (Date.now() - lastChange >= quietMs) return n;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return last;
+    };
+    const n0W137 = await waitAutoQuietW137(400, 15000);
     await writeFile(profilePatchW137, '# profile v2\n[]\n');
-    const grewAutoW137 = await waitUntil(async () => (await coreW137.listSnapshots(cfgW137)).length > n0W137, 5000);
+    const grewAutoW137 = await waitUntil(async () => (await listOwnAutoIssue62(autoW137)).length > n0W137, 15000);
     // 等这一批 fs.watch 事件（含可能的重复事件）处理完再开始恢复；否则一个迟到的重复事件
     // 可能在恢复打开 suppressAuto 之前再拍一份 auto 快照，让计数断言偶发误报。
-    await new Promise((r) => setTimeout(r, 700));
-    const n1W137 = (await coreW137.listSnapshots(cfgW137)).length;
+    const n1W137 = await waitAutoQuietW137(800, 15000);
     check(grewAutoW137, 'W137: changing the profile patch produces an auto snapshot');
     const outW137 = await toolsW137.get('undo_restore').execute({ mode: 'undo' }, {});
     check(String(outW137).includes('Restored snapshot'), 'W137: undo_restore runs in the isolated watcher fixture');
-    await new Promise((r) => setTimeout(r, 1100));
-    const n2W137 = (await coreW137.listSnapshots(cfgW137)).length;
+    const expectedAfterRestoreW137 = n1W137 + 1;
+    await waitUntil(async () => (await autoDirsW137()).length >= expectedAfterRestoreW137, 5000);
+    // 回声未被抑制时会新建快照目录；给足一个覆盖 watch 事件与慢磁盘的窗口再数。
+    await waitUntil(async () => (await autoDirsW137()).length > expectedAfterRestoreW137, 4000);
+    const n2W137 = (await autoDirsW137()).length;
     console.log(`    W137 snapshot counts: baseline=${n0W137} beforeRestore=${n1W137} afterRestore=${n2W137}`);
     check(n2W137 === n1W137 + 1, 'W137: echo writes from restore create only the pre-restore snapshot');
     await writeFile(homePatchW137, '# home v2\n[]\n');
-    const grewHomeW137 = await waitUntil(async () => (await coreW137.listSnapshots(cfgW137)).length > n2W137, 6000);
+    const grewHomeW137 = await waitUntil(async () => (await listOwnAutoIssue62(autoW137)).length > n2W137, 15000);
     check(grewHomeW137, 'W137: a real home patch change after a restore still produces an auto snapshot');
   } finally {
     for (const d of disposersW137.reverse()) { try { d(); } catch { /* ignore */ } }
@@ -7260,7 +7307,7 @@ console.log('== W136. busy gate reads Session.log and exempts only the calling s
     const tools1W136 = new Map();
     const openStoreW136 = { list: () => [{ id: 'w136-self', log: [{ type: 'turn/start', data: { turn: 1 } }] }] };
     apply(makeCtxW136(openStoreW136, tools1W136), cfgW136);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitBaseline(cfgW136.autoDir, 15000);
     await tools1W136.get('undo_snapshot').execute({ reason: 'w136-s1' }, {});
     await writeFile(join(profileW136, 'package.json'), '{"v":2}\n');
     await tools1W136.get('undo_snapshot').execute({ reason: 'w136-s2' }, {});
@@ -7269,8 +7316,9 @@ console.log('== W136. busy gate reads Session.log and exempts only the calling s
       'W136: an open turn shaped as Session.log blocks a write without a caller session');
     // 2) 同一未闭合 turn；工具第二参数带着本会话 id → 只豁免本会话，撤销可用。
     const tools2W136 = new Map();
+    const beforeW136bWait = new Set(await readdir(cfgW136.autoDir));
     apply(makeCtxW136(openStoreW136, tools2W136), cfgW136);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitBaseline(cfgW136.autoDir, 15000, beforeW136bWait);
     const allowedW136 = await tools2W136.get('undo_restore').execute({ mode: 'undo' }, { agent: { id: 'w136-self' } });
     check(String(allowedW136).includes('Restored snapshot') && (await readFile(join(profileW136, 'package.json'), 'utf8')).includes('"v":1'),
       'W136: the calling session is exempted during its own open turn');
@@ -7278,16 +7326,18 @@ console.log('== W136. busy gate reads Session.log and exempts only the calling s
     const tools3W136 = new Map();
     const otherOpenW136 = { list: () => [{ id: 'w136-self', log: [{ type: 'turn/start' }, { type: 'turn/end' }] }, { id: 'w136-other', log: [{ type: 'turn/start' }] }] };
     await writeFile(join(profileW136, 'package.json'), '{"v":3}\n');
+    const beforeW136cWait = new Set(await readdir(cfgW136.autoDir));
     apply(makeCtxW136(otherOpenW136, tools3W136), cfgW136);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitBaseline(cfgW136.autoDir, 15000, beforeW136cWait);
     const blockedOtherW136 = await tools3W136.get('undo_restore').execute({ mode: 'undo' }, { agent: { id: 'w136-self' } });
     check(String(blockedOtherW136).includes('A session is running') && (await readFile(join(profileW136, 'package.json'), 'utf8')).includes('"v":3'),
       'W136: another session with an open turn still blocks a write from an idle caller');
     // 4) 所有会话的 log 都以 turn/end 收尾 → 无调用方 id 也放行（空闲态与旧行为一致）。
     const tools4W136 = new Map();
     const closedStoreW136 = { list: () => [{ id: 'w136-self', log: [{ type: 'turn/start' }, { type: 'turn/end' }] }] };
+    const beforeW136dWait = new Set(await readdir(cfgW136.autoDir));
     apply(makeCtxW136(closedStoreW136, tools4W136), cfgW136);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitBaseline(cfgW136.autoDir, 15000, beforeW136dWait);
     const closedOutW136 = await tools4W136.get('undo_restore').execute({ mode: 'undo' }, {});
     check(String(closedOutW136).includes('Restored snapshot'), 'W136: a closed turn in Session.log does not block');
   } finally {
@@ -7502,7 +7552,7 @@ console.log('== W141b. continuous watcher storm still flushes within max wait ==
     const ctxW141b = { tools: { register: () => () => { } }, systemPrompt: { section: () => () => { } }, get: () => undefined, effect: (fn) => { const d = fn(); if (typeof d === 'function') disposersW141b.push(d); return d; }, logger: { info: () => { }, warn: (...a) => { warnW141b.push(a.map(String).join(' ')); } } };
     apply(ctxW141b, { manualDir: manualW141b, autoDir: autoW141b, homeDir: homeW141b, profileDir: profileW141b, profileName: 'web', pluginDirs: [], consent: true, createDesktopShortcut: false, keepAuto: 20, keepPre: 10, autoCleanup: true, watchDebounceMs: 300, autoEnabled: true, bootHealthEnabled: false, scheduledSnapshotEnabled: false, upgradeGuardEnabled: false, autoSafeModeAfterFails: 0 });
     const cfgW141b = coreW141b.buildConfig({ profileName: 'web', homeDir: homeW141b, profileDir: profileW141b, manualDir: manualW141b, autoDir: autoW141b, pluginDirs: [] });
-    await waitUntil(async () => (await coreW141b.listSnapshots(cfgW141b)).length >= 1, 8000);
+    await waitUntil(async () => (await listOwnAutoIssue62(autoW141b)).length >= 1, 15000);
     await sleepIssue62(700);
     // 风暴中只读自己的 autoDir（readdir 很轻），不用 listSnapshots 读全量清单，
     // 避免采样本身拖慢写入间隔，把“持续风暴”变成有安静期。
@@ -7520,12 +7570,12 @@ console.log('== W141b. continuous watcher storm still flushes within max wait ==
       }
     }
     const elapsedW141b = Date.now() - stormStartW141b;
-    if (!duringW141b) console.log('    W141b diag:', JSON.stringify({ elapsedW141b, n0W141b, dirs: await autoDirsW141b(), snaps: (await coreW141b.listSnapshots(cfgW141b)).map((s) => s.id + ':' + s.reason), warns: warnW141b.slice(0, 6) }));
+    if (!duringW141b) console.log('    W141b diag:', JSON.stringify({ elapsedW141b, n0W141b, dirs: await autoDirsW141b(), snaps: (await listOwnAutoIssue62(autoW141b)).map((s) => s.id + ':' + s.reason), warns: warnW141b.slice(0, 6) }));
     check(duringW141b > 0, `W141: a continuous 80ms storm flushes during the storm (seen at ${elapsedW141b}ms, +${duringW141b})`);
     await sleepIssue62(800);
     const contentW141b = await readFile(patchW141b, 'utf8');
     const hashW141b = coreW141b.sha1Hex(Buffer.from(contentW141b));
-    const capturedW141b = await waitUntil(async () => (await coreW141b.listSnapshots(cfgW141b)).some((s) => (s.files ?? []).some((f) => f.hash === hashW141b)), 4000);
+    const capturedW141b = await waitUntil(async () => (await listOwnAutoIssue62(autoW141b)).some((s) => (s.files ?? []).some((f) => f.hash === hashW141b)), 8000);
     check(capturedW141b && writtenW141b >= 8, `W141: after the storm the final patch content is captured (written=${writtenW141b})`);
   } finally {
     for (const d of disposersW141b.reverse()) { try { d(); } catch { /* ignore */ } }
@@ -7554,12 +7604,12 @@ console.log('== W141d. disposed watcher generation no longer writes snapshots ==
       apply(ctx, { manualDir: manual, autoDir: auto, homeDir: home, profileDir: profile, profileName: 'web', pluginDirs: [plug], consent: true, createDesktopShortcut: false, keepAuto: 20, keepPre: 10, autoCleanup: true, watchDebounceMs: 200, autoEnabled: true, bootHealthEnabled: false, scheduledSnapshotEnabled: false, upgradeGuardEnabled: false, autoSafeModeAfterFails: 0 });
       if (doDispose) for (const d of disposers.reverse()) { try { d(); } catch { /* ignore */ } }
       const cfg = coreW141d.buildConfig({ profileName: 'web', homeDir: home, profileDir: profile, manualDir: manual, autoDir: auto, pluginDirs: [plug] });
-      await waitUntil(async () => (await coreW141d.listSnapshots(cfg)).length >= 1, 8000);
+      await waitUntil(async () => (await listOwnAutoIssue62(auto)).length >= 1, 15000);
       await sleepIssue62(doDispose ? 300 : 1100);
-      const countBefore = (await coreW141d.listSnapshots(cfg)).length;
+      const countBefore = (await listOwnAutoIssue62(auto)).length;
       await writeFile(join(plug, 'lib', 'index.js'), 'export const v = 2;\n');
-      const grew = await waitUntil(async () => (await coreW141d.listSnapshots(cfg)).length > countBefore, 2500);
-      const countAfter = (await coreW141d.listSnapshots(cfg)).length;
+      const grew = await waitUntil(async () => (await listOwnAutoIssue62(auto)).length > countBefore, 15000);
+      const countAfter = (await listOwnAutoIssue62(auto)).length;
       return { grew, countBefore, countAfter };
     } finally {
       for (const d of disposers.reverse()) { try { d(); } catch { /* ignore */ } }
@@ -7681,20 +7731,35 @@ console.log('== W143. plugin echo checks reuse one tree collection per flush =='
     const ctxW143 = { tools: { register: (t) => { toolsW143.set(t.name, t); return () => { }; } }, systemPrompt: { section: () => () => { } }, get: () => undefined, effect: (fn) => { const d = fn(); if (typeof d === 'function') disposersW143.push(d); return d; }, logger: { info: () => { }, warn: () => { } } };
     apply(ctxW143, { manualDir: manualW143, autoDir: autoW143, homeDir: homeW143, profileDir: profileW143, profileName: 'web', pluginDirs: [plugW143], consent: true, createDesktopShortcut: false, keepAuto: 20, keepPre: 10, autoCleanup: true, watchDebounceMs: 200, autoEnabled: true, bootHealthEnabled: false, scheduledSnapshotEnabled: false, upgradeGuardEnabled: false, autoSafeModeAfterFails: 0 });
     const cfgW143 = coreW143.buildConfig({ profileName: 'web', homeDir: homeW143, profileDir: profileW143, manualDir: manualW143, autoDir: autoW143, pluginDirs: [plugW143] });
-    await waitUntil(async () => (await coreW143.listSnapshots(cfgW143)).length >= 1, 8000);
-    await sleepIssue62(900);
+    // 只读自己的 autoDir，不把共享 LEGACY_ROOT 里的旧快照当作 baseline 已就绪。
+    const autoDirsW143 = async () => (await readdir(autoW143)).filter((n) => /^\d{8}-\d{6}-[0-9a-f]{4}$/.test(n));
+    await waitUntil(async () => (await listOwnAutoIssue62(autoW143)).length >= 1, 15000);
     for (let i = 0; i < 6; i++) await writeFile(join(plugW143, 'lib', 'part' + i + '.js'), 'export const v = 2;\n');
-    const gotChangeW143 = await waitUntil(async () => (await coreW143.listSnapshots(cfgW143)).some((s) => s.reason === 'plugin-code-change'), 5000);
+    const gotChangeW143 = await waitUntil(async () => (await listOwnAutoIssue62(autoW143)).some((s) => s.reason === 'plugin-code-change'), 15000);
     check(gotChangeW143, 'W143: editing several plugin files produces a plugin-code-change auto snapshot');
-    await sleepIssue62(500);
-    const beforeUndoW143 = (await coreW143.listSnapshots(cfgW143)).length;
+    // 等这一轮 watch 事件落完：只数自己 autoDir 里的快照目录，连续 800ms 不变才算稳定。
+    const waitAutoQuietW143 = async (quietMs = 800, ms = 15000) => {
+      const t0 = Date.now();
+      let last = -1, lastChange = Date.now();
+      while (Date.now() - t0 < ms) {
+        const n = (await autoDirsW143()).length;
+        if (n !== last) { last = n; lastChange = Date.now(); }
+        else if (Date.now() - lastChange >= quietMs) return n;
+        await sleepIssue62(50);
+      }
+      return last;
+    };
+    const beforeUndoW143 = await waitAutoQuietW143();
     const undoOutW143 = await toolsW143.get('undo_restore').execute({ mode: 'undo' }, {});
     check(String(undoOutW143).includes('Restored snapshot'), 'W143: undo_restore runs in the multi-file plugin fixture');
-    await sleepIssue62(1000);
-    const afterUndoW143 = (await coreW143.listSnapshots(cfgW143)).length;
+    const expectedAfterUndoW143 = beforeUndoW143 + 1;
+    await waitUntil(async () => (await autoDirsW143()).length >= expectedAfterUndoW143, 5000);
+    // 回声事件若没被抑制，watcher 会新建快照目录；目录一建就能看见，不必等 manifest 落盘。
+    await waitUntil(async () => (await autoDirsW143()).length > expectedAfterUndoW143, 3000);
+    const afterUndoW143 = (await autoDirsW143()).length;
     check(afterUndoW143 === beforeUndoW143 + 1, `W143: echo writes from restoring the multi-file plugin add only the pre-restore snapshot (${beforeUndoW143} -> ${afterUndoW143})`);
     await writeFile(join(plugW143, 'lib', 'part0.js'), 'export const v = 3;\n');
-    const grewAfterRestoreW143 = await waitUntil(async () => (await coreW143.listSnapshots(cfgW143)).length > afterUndoW143, 5000);
+    const grewAfterRestoreW143 = await waitUntil(async () => (await listOwnAutoIssue62(autoW143)).length > afterUndoW143, 15000);
     check(grewAfterRestoreW143, 'W143: a real plugin change after the echo restore still produces an auto snapshot');
     const idxTextW143 = await readFile(fileURLToPath(new URL('../lib/index.js', import.meta.url)), 'utf8');
     const cachePosW143 = idxTextW143.indexOf('const echoTreeCache = new Map()');
