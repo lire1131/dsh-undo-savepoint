@@ -2,6 +2,24 @@
 
 Notable changes to dsh-undo-savepoint. Dates are in local time (UTC+8). 中文版:[CHANGELOG.md](CHANGELOG.md)
 
+## [0.5.7] - 2026-12-24
+
+### Changed
+
+- **DSH 0.3.0-rc.5 support**. rc.5 only adjusts pwsh tool argument compatibility and the terminal card status display. The plugin's contact surface is unchanged and no new patch variant or configuration change is required.
+
+### Fixed
+
+- **Continuous writes no longer make DSH exit** (#62). Pending snapshot events are deduplicated per path and handled after at most 10 seconds by default; a longer debounce setting is honored.
+- **Automatic snapshots now run one at a time**. New changes queue for the next round while a snapshot is still being written, and replaced or disposed watchers no longer react to events.
+- **Runtime dependencies are no longer treated as user plugins**. Dependency links under a DSH runtime package's own node_modules are skipped, while user plugins and explicit plugin directories are still collected.
+- **Restoring multi-file plugins is faster**. Each plugin directory is read once per automatic snapshot round, and real code edits after a restore still produce automatic snapshots.
+
+### Tests
+
+- The smoke suite grows from 873 to 895 checks and e2e-watch from 14 to 17, covering continuous writes, serialized snapshots, runtime dependency filtering and multi-file plugin restores.
+- The suite also passes in a clean copy with no installed dependencies and no interactive consent prompt. Startup and file-watcher checks now wait on actual conditions.
+
 ## [0.5.6] - 2026-12-18
 
 ### Changed
