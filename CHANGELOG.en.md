@@ -2,6 +2,20 @@
 
 Notable changes to dsh-undo-savepoint. Dates are in local time (UTC+8). 中文版:[CHANGELOG.md](CHANGELOG.md)
 
+## [0.5.8] - 2026-12-29
+
+### Changed
+
+- **DSH 0.4.0-rc.1 support**. The session-archive tolerance patch manifest adds the 0.4.0-rc.1 variant and marks the list isolation patch as resolved by the official build on the 0.4 line. The session format, services, tool events and UI are unchanged.
+
+### Fixed
+
+- **Correct tolerance patch status on DSH 0.4.0-rc.1**. After upgrading to 0.4.0-rc.1, the startup health check no longer reports the session-archive tolerance patches as not matching the current version and again reports the two pending patches.
+
+### Tests
+
+- The smoke suite grows from 895 to 898 checks to cover pending, applied and resolved-declaration status for the 0.4.0-rc.1 shape.
+
 ## [0.5.7] - 2026-12-24
 
 ### Changed
