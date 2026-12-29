@@ -1411,6 +1411,14 @@ console.log('== B4b. patch manifest: multi-version substrings + client declarati
   const mixedText = [selfheal.variants[0].new, isolate.variants[1].new, tolerate.variants[0].new].join('\n');
   const rMixed = matchPatchesInText(mixedText, manifest.patches);
   check(rMixed.missing.length === 0 && rMixed.unmatched.length === 0, 'B4b: any-variant applied counts as applied (cross-version upgrade)');
+  // 0.4.0-rc.1 形态（v0.5.8-canary.1）：selfheal 第 4 变体命中，isolate 在 0.4 线按 obsoletedOn 归入 obsoleted。
+  const rc1OldForm = [selfheal.variants[3].old, tolerate.variants[2].old].join('\n');
+  const rRc1 = matchPatchesInText(rc1OldForm, manifest.patches, '0.4.0-rc.1');
+  check(rRc1.missing.length === 2 && rRc1.missing.includes('appendBatch-selfheal') && rRc1.missing.includes('readFirstZstdLine-tolerant') && rRc1.unmatched.length === 0 && rRc1.obsoleted.length === 1 && rRc1.obsoleted[0] === 'listArtifacts-isolate', 'B4b: 0.4.0-rc.1-form product resolves (missing=2, isolate obsoleted, unmatched=0)');
+  const rc1AppliedForm = [selfheal.variants[3].new, tolerate.variants[2].old].join('\n');
+  const rRc1Applied = matchPatchesInText(rc1AppliedForm, manifest.patches, '0.4.0-rc.1');
+  check(rRc1Applied.missing.length === 1 && rRc1Applied.missing[0] === 'readFirstZstdLine-tolerant' && rRc1Applied.unmatched.length === 0 && rRc1Applied.obsoleted.length === 1 && rRc1Applied.obsoleted[0] === 'listArtifacts-isolate', 'B4b: 0.4.0-rc.1-form applied selfheal resolves (missing=1, isolate obsoleted)');
+  check(Array.isArray(isolate.obsoletedOn) && isolate.obsoletedOn.includes('0.4'), 'B4b: manifest declares listArtifacts-isolate obsoleted on 0.4');
   // 全不命中 → unmatched（驱动启动告警）；带 0.1.5 版本时清单声明消解的补丁归入 obsoleted
   const rJunk = matchPatchesInText('const x = 1;', manifest.patches);
   check(rJunk.unmatched.length === manifest.patches.length, 'B4b: unrelated text reports all unmatched');

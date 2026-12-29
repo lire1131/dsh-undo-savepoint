@@ -23,6 +23,11 @@
           "note": "DSH 0.3.0-rc.1 形态：appendBatch 改名为 persistBatch(header, events, isMaterialized, inheritedEventCount)，无 ENOENT 自愈。",
           "old": "\tasync persistBatch(header, events, isMaterialized, inheritedEventCount) {\n\t\tthis.coldLogMemo.delete(header.id);\n\t\tawait this.ensureRootEncoding();\n\t\tif (isMaterialized) await this.appendLines(header, events);\n\t\telse {\n\t\t\tawait this.materialize(header, inheritedEventCount, events);\n\t\t\tthis.tracker.materialized(header.id);\n\t\t}\n\t}",
           "new": "\tasync persistBatch(header, events, isMaterialized, inheritedEventCount) {\n\t\tthis.coldLogMemo.delete(header.id);\n\t\tawait this.ensureRootEncoding();\n\t\tif (isMaterialized) {\n\t\t\ttry {\n\t\t\t\tawait this.appendLines(header, events);\n\t\t\t} catch (error) {\n\t\t\t\tif (isENOENT(error)) await this.materialize(header, inheritedEventCount, events);\n\t\t\t\telse throw error;\n\t\t\t}\n\t\t} else {\n\t\t\tawait this.materialize(header, inheritedEventCount, events);\n\t\t\tthis.tracker.materialized(header.id);\n\t\t}\n\t}"
+        },
+        {
+          "note": "DSH 0.4.0-rc.1 形态：persistBatch 末尾多 notifyFlushed(header.id)，其余同 0.3.0 形态。",
+          "old": "\tasync persistBatch(header, events, isMaterialized, inheritedEventCount) {\n\t\tthis.coldLogMemo.delete(header.id);\n\t\tawait this.ensureRootEncoding();\n\t\tif (isMaterialized) await this.appendLines(header, events);\n\t\telse {\n\t\t\tawait this.materialize(header, inheritedEventCount, events);\n\t\t\tthis.tracker.materialized(header.id);\n\t\t}\n\t\tthis.notifyFlushed(header.id);\n\t}",
+          "new": "\tasync persistBatch(header, events, isMaterialized, inheritedEventCount) {\n\t\tthis.coldLogMemo.delete(header.id);\n\t\tawait this.ensureRootEncoding();\n\t\tif (isMaterialized) {\n\t\t\ttry {\n\t\t\t\tawait this.appendLines(header, events);\n\t\t\t} catch (error) {\n\t\t\t\tif (isENOENT(error)) await this.materialize(header, inheritedEventCount, events);\n\t\t\t\telse throw error;\n\t\t\t}\n\t\t} else {\n\t\t\tawait this.materialize(header, inheritedEventCount, events);\n\t\t\tthis.tracker.materialized(header.id);\n\t\t}\n\t\tthis.notifyFlushed(header.id);\n\t}"
         }
       ],
       "obsoletedOn": [
@@ -47,7 +52,8 @@
       ],
       "obsoletedOn": [
         "0.2",
-        "0.3"
+        "0.3",
+        "0.4"
       ],
       "obsoletedNote": "DSH 0.2.2 起官方 readListedHeader 已隔离 SessionPersistenceCorruptionError，无锚点属预期。"
     },
